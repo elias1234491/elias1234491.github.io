@@ -47,15 +47,17 @@ export class Surface {
 }
 
 /** Kleines Brett. pos: 64 Zeichen a1..h8. flip = Schwarz unten. */
-export function drawMiniBoard(s, pos, x, y, size, { flip = false, move = null, zones = false, last = null } = {}) {
+export function drawMiniBoard(s, pos, x, y, size, { flip = false, move = null, zones = false, last = null, pick = null, targets = [] } = {}) {
   const c = s.ctx, q = size / 8, sx = (f) => x + (flip ? 7 - f : f) * q, sy = (r) => y + (flip ? r : 7 - r) * q;
   c.save(); rr(c, x, y, size, size, 20); c.clip();
   for (let r = 0; r < 8; r++) for (let f = 0; f < 8; f++) {
     c.fillStyle = (f + r) & 1 ? C.light : C.dark; c.fillRect(sx(f), sy(r), q + 1, q + 1);
     if (last && last.includes(r * 8 + f)) { c.fillStyle = 'rgba(255,214,80,.55)'; c.fillRect(sx(f), sy(r), q + 1, q + 1); }
+    if (pick === r * 8 + f) { c.fillStyle = 'rgba(255,190,40,.85)'; c.fillRect(sx(f), sy(r), q + 1, q + 1); }
     if (zones) s.zone('sq', sx(f), sy(r), q, q, r * 8 + f);
   }
   for (let i = 0; i < 64; i++) if (pos[i] !== '.') drawPiece(c, pos[i], sx(i & 7) + q * 0.07, sy(i >> 3) + q * 0.04, q * 0.86);
+  for (const t of targets) { const x0 = sx(t & 7) + q / 2, y0 = sy(t >> 3) + q / 2; c.beginPath(); if (pos[t] === '.') { c.arc(x0, y0, q * 0.17, 0, 7); c.fillStyle = '#ffbe28'; c.fill(); c.lineWidth = 3; c.strokeStyle = '#15181f'; c.stroke(); } else { c.arc(x0, y0, q * 0.42, 0, 7); c.lineWidth = 8; c.strokeStyle = '#ffbe28'; c.stroke(); } }
   if (move) {
     const [a, b] = move, x0 = sx(a & 7) + q / 2, y0 = sy(a >> 3) + q / 2, x1 = sx(b & 7) + q / 2, y1 = sy(b >> 3) + q / 2, an = Math.atan2(y1 - y0, x1 - x0), L = Math.hypot(x1 - x0, y1 - y0);
     for (const [col, k] of [['#ffffff', 7], ['#0a9fe0', 0]]) {

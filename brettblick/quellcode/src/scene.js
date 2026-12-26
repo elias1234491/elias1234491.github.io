@@ -36,6 +36,7 @@ export class BoardView extends THREE.Group {
     this.ring = flat(new THREE.Mesh(new THREE.RingGeometry(0.4, 0.49, 48), basic('#ffffff', 0.95)), 5); this.ring.rotation.x = -Math.PI / 2; this.ring.visible = false; this.add(this.ring);
     this.tiles = [0, 1].map((i) => { const m = bar(0, 0, 0.98, 0.98, basic(i ? '#29c5ff' : '#ffffff', i ? 0.42 : 0.35), 2); m.visible = false; this.add(m); return m; });
     this.cursor = bar(0, 0, 0.98, 0.98, basic('#ffcf5c', 0.5), 3); this.cursor.visible = false; this.add(this.cursor);
+    this.goals = new THREE.Group(); this.add(this.goals); this.dotGeo = new THREE.CircleGeometry(0.17, 32); this.hitGeo = new THREE.RingGeometry(0.36, 0.47, 40); this.goalMat = basic('#ffcf5c', 0.95);
     this.picked = bar(0, 0, 0.98, 0.98, basic('#ffcf5c', 0.8), 3); this.picked.visible = false; this.add(this.picked);
   }
   /** Setzt die Gruppe aus zwei gegenüberliegenden Ecken (a1 und h8, Weltkoordinaten) auf das Brett. */
@@ -45,6 +46,11 @@ export class BoardView extends THREE.Group {
     this.position.copy(mid); this.rotation.set(0, Math.atan2(-dz, dx) - Math.PI / 4, 0); this.scale.setScalar(Math.max(1e-3, side / 8)); this.updateMatrixWorld(true);
   }
   corner(i) { const [x, z] = [[-4, 4], [4, 4], [4, -4], [-4, -4]][i]; return new THREE.Vector3(x, 0, z).applyMatrix4(this.matrixWorld); }
+  /** Gewählte Figur: mögliche Zielfelder zeigen (Punkt = leeres Feld, Ring = Schlagen) und den Tipp-Pfeil so lange ausblenden. */
+  focus(from, targets = [], taken = () => false) {
+    this.goals.clear(); const on = from !== null; this.mark(this.picked, from); this.arrow.visible = !on; for (const m of [this.ring, ...this.tiles]) m.material.visible = !on;
+    for (const s of targets) { const m = flat(new THREE.Mesh(taken(s) ? this.hitGeo : this.dotGeo, this.goalMat), 4); m.rotation.x = -Math.PI / 2; m.position.copy(sqLocal(s, 0.02)); this.goals.add(m); }
+  }
   setup(on) { this.grid.visible = this.fill.visible = on; }
   mark(mesh, s) { mesh.visible = s !== null && s !== undefined; if (mesh.visible) { const p = sqLocal(s, 0.012); mesh.position.copy(p); } }
   showMove(from, to) {

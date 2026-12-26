@@ -13,6 +13,10 @@ p{margin:0;color:#c5cdd9;max-width:34em}
 button{font:750 22px Figtree,system-ui,sans-serif;min-height:68px;padding:0 36px;border:0;border-radius:34px;background:#29c5ff;color:#03202c;cursor:pointer;align-self:flex-start}
 button:hover{background:#8be1ff}button:focus-visible{outline:4px solid #fff;outline-offset:3px}button:disabled{background:#343b48;color:#b9c2d0;cursor:default}
 ol{margin:0;padding:0;list-style:none;display:grid;gap:12px;color:#fff}li{display:flex;gap:14px;align-items:baseline}li b{color:#29c5ff;font-size:24px;line-height:1;width:20px;flex:none}
+.row{display:flex;flex-wrap:wrap;gap:14px}.quiet{background:#2a303c;color:#fff}.quiet:hover{background:#465062}[hidden]{display:none!important}
+.note{background:#212630;border-radius:24px;padding:22px 26px;display:grid;gap:14px;max-width:38em}.note strong{font-size:22px;line-height:1.25}.note small{color:#b9c2d0;font-size:14px;overflow-wrap:anywhere}.note p b{color:#fff}
+.dlg{display:grid;gap:8px;max-width:340px}.dlg span{display:flex;align-items:center;gap:12px;background:#15181f;border-radius:14px;padding:10px 14px;font-weight:650;color:#b9c2d0}.dlg small{margin-left:auto}.dlg span:before{content:'';width:26px;height:26px;border-radius:7px;border:3px solid #6b7485;flex:none}.dlg .on{color:#fff;outline:3px solid #29c5ff}.dlg .on:before{background:#29c5ff url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20'%3E%3Cpath d='M4 10l4 4 8-9' fill='none' stroke='%2303202c' stroke-width='3'/%3E%3C/svg%3E");border-color:#29c5ff}
+.pic video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000}
 #status{min-height:1.5em;color:#ffcf5c}footer{font-size:14px;color:#8f99a9}footer a{color:inherit}
 @media(max-width:820px){main{grid-template-columns:1fr;grid-template-rows:auto 1fr}.pic{aspect-ratio:3/2;order:-1}}
 </style>
@@ -20,12 +24,15 @@ ol{margin:0;padding:0;list-style:none;display:grid;gap:12px;color:#fff}li{displa
 <body><main><section class="text">
 <h1>Brettblick</h1>
 <p>Stockfish schaut auf dein echtes Schachbrett und zeigt dir den besten Zug direkt auf den Feldern. Für Training und Analyse mit der Quest 3 oder 3S.</p>
-<ol><li><b>1</b>Zieh mit dem Controller ein Viereck über dein Brett.</li><li><b>2</b>Stell die Grundstellung auf und drück Analysieren.</li><li><b>3</b>Spiel einfach los. Nach jedem Zug kommt der nächste Tipp von selbst.</li></ol>
-<button id="go" disabled>Wird geladen …</button><div id="status" role="status"></div>
-<footer>Version 3 mit Automatik. Kamerabilder bleiben auf dem Headset. Stockfish 19, <a href="LICENSE">GPL-3.0</a>, <a href="https://github.com/elias1234491/elias1234491.github.io/tree/main/brettblick/quellcode">Quellcode</a>.</footer>
-</section><div class="pic" role="img" aria-label="Schachbrett mit eingeblendetem Pfeil für den besten Zug"><small>Simulation</small></div></main>
+<ol id="steps"><li><b>1</b>Zieh mit dem Controller ein Viereck über dein Brett.</li><li><b>2</b>Stell die Grundstellung auf und drück Analysieren.</li><li><b>3</b>Spiel einfach los. Nach jedem Zug kommt der nächste Tipp von selbst.</li></ol>
+<div id="ask" class="note" hidden><strong>Gleich fragt die Quest nach Kameras.</strong><div class="dlg" aria-hidden="true"><span class="on">Headset-Kameras<small>Headset cameras</small></span><span>Virtuelle Kameras<small>Virtual cameras</small></span></div><p>Setz den Haken bei <b>Headset-Kameras</b> und drück erst dann auf Zulassen. Am Anfang ist nur „Virtuelle Kameras“ angehakt, damit sieht die App dein Brett nicht.</p></div>
+<div id="fix" class="note" hidden><strong id="fixhead"></strong><ol><li><b>1</b>Meta-Taste drücken und die Einstellungen (Settings) öffnen.</li><li><b>2</b>Datenschutz und Sicherheit (Privacy &amp; safety), dann Browser.</li><li><b>3</b>Headset-Kameras (Headset cameras) einschalten.</li><li><b>4</b>Hierher zurück und „Kamera nochmal prüfen“ drücken.</li></ol><small id="info"></small></div>
+<div class="row"><button id="go" disabled>Wird geladen …</button><button id="alt" class="quiet" hidden>Ohne Kamera spielen</button></div><div id="status" role="status"></div>
+<footer>Version 4. Kamerabilder bleiben auf dem Headset. Stockfish 19, <a href="LICENSE">GPL-3.0</a>, <a href="https://github.com/elias1234491/elias1234491.github.io/tree/main/brettblick/quellcode">Quellcode</a>.</footer>
+</section><div class="pic" id="pic" role="img" aria-label="Schachbrett mit eingeblendetem Pfeil für den besten Zug"><video id="live" muted playsinline autoplay hidden></video><small id="cap">Simulation</small></div></main>
 <script type="module">
-const go = document.getElementById('go'), status = document.getElementById('status'); let app, cam = false;
+const go = document.getElementById('go'), status = document.getElementById('status'); let app, cam = 'ask', old = null; // ask = noch nicht gefragt, ok, fail
+const $ = (id) => document.getElementById(id);
 const say = (t) => { status.textContent = t; };
 async function boot() {
   if (!window.BRETTBLICK && (location.protocol === 'file:' || location.protocol === 'content:')) return stop('Als Datei geöffnet kann die App nicht starten. Sie braucht eine Internet-Adresse mit https.');
@@ -33,9 +40,12 @@ async function boot() {
   if (/Android.*Mobile/.test(navigator.userAgent) && !/OculusBrowser|Quest/.test(navigator.userAgent)) return stop('Am Handy geht es leider nicht. Öffne diese Adresse im Browser deiner Quest 3.');
   if (!navigator.xr || !(await navigator.xr.isSessionSupported('immersive-ar').catch(() => false))) return stop('Öffne diese Seite im Browser deiner Quest 3. Hier gibt es keinen AR-Modus.');
   await document.fonts.load('700 40px Figtree');
-  const { App } = window.BRETTBLICK?.app || await import('./src/main.js'); app = new App(); window.brettblick = app;
-  app.onEnd = () => { go.disabled = false; label(); };
-  cam = (await navigator.permissions?.query({ name: 'camera' }).catch(() => null))?.state === 'granted'; go.disabled = false; label();
+  const { App, noCameraHeadset } = window.BRETTBLICK?.app || await import('./src/main.js'); app = new App(); window.brettblick = app; old = noCameraHeadset();
+  app.onEnd = () => { cam = 'ask'; check(); };
+  // Schon einmal erlaubt? Dann gleich nachsehen, ob wirklich die richtige Kamera kommt
+  if ((await navigator.permissions?.query({ name: 'camera' }).catch(() => null))?.state === 'granted') await check(); else show();
+  // Zurück aus den Einstellungen: von selbst noch einmal prüfen
+  addEventListener('focus', () => { if (cam === 'fail' && !app.renderer.xr.isPresenting) check(); });
 }
 // Verständlicher Grund plus kurze Angaben zum Weitergeben
 async function why(e) {
@@ -43,15 +53,20 @@ async function why(e) {
   const file = !/^https?:$/.test(location.protocol), info = `${dev}, ${br ? br[1] + ' ' + br[2] : 'Browser ?'}, ${location.protocol} AR ${await has('immersive-ar')}, VR ${await has('immersive-vr')}. ${(e.log || [e.name + ' ' + e.message]).join(', ')}`;
   return (file ? 'Die VR erlaubt AR nicht für eine Seite, die als Datei geöffnet ist. Die App braucht dafür wahrscheinlich eine Internet-Adresse. ' : 'AR startet nicht. Schau in den Browser-Einstellungen, ob AR für diese Seite erlaubt ist. ') + 'Angaben: ' + info;
 }
-const label = () => { go.textContent = cam ? 'AR starten' : 'Kamera erlauben'; };
+function show() {
+  const e = app.camFail; go.disabled = false; go.textContent = cam === 'ok' ? 'AR starten' : cam === 'fail' ? 'Kamera nochmal prüfen' : 'Kamera erlauben';
+  $('steps').hidden = cam !== 'ok'; $('ask').hidden = cam !== 'ask'; $('fix').hidden = cam !== 'fail'; $('alt').hidden = cam === 'ok';
+  if (cam === 'fail') { $('fixhead').textContent = old ? `${old} gibt dem Browser keine Kamera. Das können nur Quest 3 und 3S. Du kannst ohne Kamera spielen.` : e?.kind === 'busy' ? 'Eine andere App benutzt gerade die Kamera. Schließ sie und prüf es noch einmal.' : 'Die Headset-Kamera ist noch nicht erlaubt. So geht es:'; $('fix').querySelector('ol').hidden = !!old || e?.kind === 'busy'; $('info').textContent = 'Angaben: ' + (e?.info || e?.message || ''); }
+  const v = $('live'), on = cam === 'ok'; v.hidden = !on; v.srcObject = on ? app.camera.stream : null; if (on) v.play().catch(() => {}); $('cap').textContent = on ? 'Das sieht die Kamera gerade' : 'Simulation';
+}
+async function check() {
+  if (check.busy) return; check.busy = true; go.disabled = true; go.textContent = 'Kamera wird geprüft …'; say('');
+  cam = (await app.findCamera()) ? 'ok' : 'fail'; check.busy = false; show(); if (cam === 'ok') say('Die Kamera geht. Du kannst starten.');
+}
+const start = async (manual) => { go.disabled = true; $('live').srcObject = null; say(''); try { await app.enter({ manual }); } catch (e) { show(); say(await why(e)); } };
 const stop = (t) => { go.textContent = 'Nicht verfügbar'; say(t); };
-go.onclick = async () => {
-  say('');
-  if (!cam) { // Erst fragen, dann AR: Der Browser braucht für den AR-Start einen frischen Klick
-    try { await app.camera.open(); } catch (e) { say(e.name === 'NotAllowedError' ? 'Ohne Kamera kann ich Züge nicht selbst sehen. Du kannst sie aber antippen.' : 'Kamera noch nicht gefunden. Ich versuche es im AR-Modus noch einmal.'); }
-    cam = true; return label();
-  }
-  go.disabled = true; try { await app.enter(); } catch (e) { go.disabled = false; say(await why(e)); }
-};
+// Erst Kamera, dann AR: Der Browser braucht für den AR-Start einen frischen Klick
+go.onclick = () => (cam === 'ok' ? start(false) : check());
+$('alt').onclick = () => start(true);
 boot().catch((e) => stop('Fehler beim Laden: ' + e.message));
 </script></body></html>

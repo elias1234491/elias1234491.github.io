@@ -5,14 +5,14 @@ const arg = Object.fromEntries(process.argv.slice(2).map((a) => a.split('='))), 
 const srv = await serve(port), br = await pw.chromium.launch({ args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
 const page = await br.newPage({ viewport: { width: 1400, height: 1000 }, deviceScaleFactor: shots ? +(arg.dpr || 1) : 0.4 }); const logs = [];
 page.on('console', (m) => { if (['error', 'warning'].includes(m.type()) && !/GPU stall|GL Driver|swiftshader/i.test(m.text())) logs.push(m.text()); }); page.on('pageerror', (e) => logs.push('PAGEERROR ' + e.message));
-await page.goto(`http://127.0.0.1:${port}/tests/sim.html?single=${arg.single || ''}&theme=${arg.theme || 'wood'}&table=${encodeURIComponent(arg.table || '#3d3a38')}&rot=${arg.rot || (black ? Math.PI + .05 : .06)}`); try { await page.waitForFunction(() => window.ready, null, { timeout: 20000 }); } catch { console.log('Simulator startet nicht', logs); process.exit(1); }
+await page.goto(`http://127.0.0.1:${port}/tests/sim.html?single=${arg.single || ''}&theme=${arg.theme || 'wood'}&table=${encodeURIComponent(arg.table || '#3d3a38')}&nopaint=${arg.nopaint || ''}&rot=${arg.rot || (black ? Math.PI + .05 : .06)}`); try { await page.waitForFunction(() => window.ready, null, { timeout: 20000 }); } catch { console.log('Simulator startet nicht', logs); process.exit(1); }
 await page.evaluate(() => {
   const { dev, THREE, B, S } = SIM, W = (ms) => new Promise((r) => setTimeout(r, ms)), c = dev.controllers.right;
   const lookQ = (from, to) => new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().lookAt(from, to, new THREE.Vector3(0, 1, 0)));
   window.T = {
     W, look(from, to) { const q = lookQ(from, to); dev.position.set(from.x, from.y, from.z); dev.quaternion.set(q.x, q.y, q.z, q.w); },
     async tip(p) { const d = new THREE.Vector3(0, -.8, -.6).normalize(), o = p.clone().addScaledVector(d, -.03), q = lookQ(o, p); c.position.set(o.x, o.y, o.z); c.quaternion.set(q.x, q.y, q.z, q.w); await W(160); },
-    async aim(p) { const o = new THREE.Vector3(.12, .98, .02), q = lookQ(o, p); c.position.set(o.x, o.y, o.z); c.quaternion.set(q.x, q.y, q.z, q.w); await W(160); },
+    async aim(p) { const o = new THREE.Vector3(.12, .98, .02), q = lookQ(o, p); c.position.set(o.x, o.y, o.z); c.quaternion.set(q.x, q.y, q.z, q.w); await W(260); },
     async trig(v) { c.updateButtonValue('trigger', v); await W(160); },
     btnPos(s, id, data) { const b = s.buttons.find((x) => x.id === id && (data === undefined || x.data === data)); if (!b) throw new Error('Knopf fehlt: ' + id + ' in ' + app.state); s.mesh.updateWorldMatrix(true, false); const g = s.mesh.geometry.parameters; return new THREE.Vector3(((b.x + b.w / 2) / s.w - .5) * g.width, (.5 - (b.y + b.h / 2) / s.h) * g.height, 0).applyMatrix4(s.mesh.matrixWorld); },
     async click(s, id, data) { await T.aim(T.btnPos(app[s], id, data)); await T.trig(1); await T.trig(0); },
@@ -23,8 +23,9 @@ await page.evaluate(() => {
 });
 const shot = async (n) => { if (shots) { await page.evaluate(() => { return T.W(250).then(() => simRoom()); }); await page.screenshot({ path: `${shots}/${n}.png` }); } };
 await page.evaluate(async (auto) => { app.auto = auto; await app.enter(); await T.W(900); }, !!arg.auto); await shot('1-start');
-await page.evaluate(async () => { await T.tip(T.corner(-1, 1, .006)); await T.trig(1); await T.tip(T.corner(.3, -.3)); }); await shot('2-ziehen');
-await page.evaluate(async () => { await T.tip(T.corner(1, -1, .006)); await T.trig(0); await T.W(900); }); if (black) await page.evaluate(() => T.click('hint', 'side')); await shot('3-pruefen');
+const err = +(arg.err || .006); const frameErr = () => page.evaluate(() => Math.max(...[[-1, 1], [1, 1], [1, -1], [-1, -1]].map(([x, z], i) => { const a = app.board.corner(i), b = T.corner(x, z); return Math.hypot(a.x - b.x, a.z - b.z) * 1000; })));
+await page.evaluate(async (err) => { await T.tip(T.corner(-1, 1, err)); await T.trig(1); await T.tip(T.corner(.3, -.3)); }, err); await shot('2-ziehen');
+await page.evaluate(async (err) => { await T.tip(T.corner(1, -1, err)); await T.trig(0); await T.W(900); }, err); if (black) await page.evaluate(() => T.click('hint', 'side')); await shot('3-pruefen');
 console.log('nach dem Ziehen:', await page.evaluate(() => { const c = [[-1, 1], [1, 1], [1, -1], [-1, -1]].map(([x, z], i) => (app.board.corner(i).distanceTo(T.corner(x, z)) * 1000).toFixed(1) + ' mm'); return app.state + ' Eckabweichung ' + c.join(', '); }));
 await page.evaluate(async () => { await T.click('hint', 'ok'); await T.W(300); }); await shot('4-bereit');
 await page.evaluate(async () => { await T.click('panel', 'analyse'); for (let i = 0; i < 400 && app.state !== 'grid' && app.busy; i++) await T.W(50); await T.W(200); }); await shot('5-gitter');
@@ -32,20 +33,21 @@ const gridErr = () => page.evaluate(() => { const { THREE, dev, B, S } = SIM; co
 console.log('Zustand', await page.evaluate(() => app.state + ' ' + (app.msg?.text || '')), 'Gitterfehler in Feldern:', (await gridErr()).toFixed(3), 'Güte', await page.evaluate(() => app.loc?.score.toFixed(1)));
 await page.evaluate(async () => { await T.click('panel', 'gridok'); await T.idle(); await T.W(300); }); await shot('6-erster-zug');
 if (arg.auto) {
-  const mv = (arg.moves || 'e4 e5 Nf3 Nc6 Bc4 Nf6 d3 Be7 O-O O-O').split(' '), g = new Chess(), times = []; let good = 0, bad = 0; const strip = (f, sq) => { const r = f.split(' ')[0].split('/').map((x) => x.replace(/\d/g, (d) => '.'.repeat(+d))), y = 8 - sq[1], x = sq.charCodeAt(0) - 97; r[y] = r[y].slice(0, x) + '.' + r[y].slice(x + 1); return r.map((q) => q.replace(/\.+/g, (z) => z.length)).join('/'); }, ix = (q) => q.charCodeAt(0) - 97 + (q[1] - 1) * 8;
+  const mv = (arg.moves || 'e4 e5 Nf3 Nc6 Bc4 Nf6 d3 Be7 O-O O-O').split(' '), g = new Chess(), times = [], frame = [await frameErr()]; if (arg.bump) await page.evaluate((k) => { window.bumpAt = k; }, +arg.bump); let good = 0, bad = 0; const strip = (f, sq) => { const r = f.split(' ')[0].split('/').map((x) => x.replace(/\d/g, (d) => '.'.repeat(+d))), y = 8 - sq[1], x = sq.charCodeAt(0) - 97; r[y] = r[y].slice(0, x) + '.' + r[y].slice(x + 1); return r.map((q) => q.replace(/\.+/g, (z) => z.length)).join('/'); }, ix = (q) => q.charCodeAt(0) - 97 + (q[1] - 1) * 8;
   for (const [n, s] of mv.entries()) {
     const f0 = g.fen(), m = g.move(s), r = await page.evaluate(async ({ f0, lf, f1, from, to, side, k }) => {
-      const { THREE } = SIM, cur = () => app.game.fen(), t = []; T.look(new THREE.Vector3(Math.sin(k) * .07, 1.27 + Math.cos(k * 2) * .04, .1), new THREE.Vector3(.07, .76, -.4));
+      const { THREE } = SIM, cur = () => app.game.fen(), t = []; T.look(new THREE.Vector3(Math.sin(k * 1.7) * .12, 1.24 + Math.cos(k * 2) * .07, .08 + Math.cos(k * 1.3) * .06), new THREE.Vector3(.03 + Math.sin(k * 2.3) * .08, .76, -.42 + Math.cos(k * 1.9) * .06));
+      if (window.bumpAt === k) { SIM.B.position.x += .016; SIM.B.position.z -= .011; SIM.B.rotation.y += .035; SIM.B.updateMatrixWorld(true); }
       setHand(from, side); await T.W(1500); t.push(cur() === f0); SIM.setFen(lf); setHand(to, side); await T.W(3200); t.push(cur() === f0); // Figur schwebt in der Hand
       SIM.setFen(f1); setHand(null); const s = performance.now(); while (performance.now() - s < 14000 && cur() === f0 && app.state === 'play') await T.W(50); return { t, dt: performance.now() - s, fen: cur(), state: app.state, last: app.last?.best[0] };
     }, { f0, lf: strip(f0, m.from), f1: g.fen(), from: ix(m.from), to: ix(m.to), side: m.color === 'w' ? 1 : -1, k: n + 1 });
-    const ok = r.fen === g.fen() && r.t.every(Boolean); ok ? (good++, times.push(r.dt)) : bad++; if (!ok || arg.v) console.log(s, ok ? 'ok' : 'PROBLEM', r.state, 'ruhig bei Hand/Schweben:', r.t.join('/'), Math.round(r.dt) + 'ms', ok ? '' : r.fen + ' ' + JSON.stringify(r.last?.moves));
+    const e1 = await frameErr(); frame.push(e1); const ok = r.fen === g.fen() && r.t.every(Boolean); ok ? (good++, times.push(r.dt)) : bad++; if (!ok || arg.v) console.log(s, ok ? 'ok' : 'PROBLEM', r.state, 'ruhig bei Hand/Schweben:', r.t.join('/'), Math.round(r.dt) + 'ms', 'Rahmen ' + e1.toFixed(1) + ' mm', ok ? '' : r.fen + ' ' + JSON.stringify([r.last?.moves, 'm', r.last?.margin, 'a', r.last?.arrival, 'l', r.last?.overLifted, 'w', r.last?.misfit]));
     if (!ok) await page.evaluate((h) => { const C = app.game.constructor; app.game = new C(); h.forEach((x) => app.game.move(x)); app.state = 'play'; app.draw(); }, g.history());
     if (shots && n === mv.length - 1) { await page.evaluate(() => T.idle()); await shot('auto'); }
   }
   const back = await page.evaluate(async () => { await T.idle(); const n = app.game.history().length; await T.click('panel', 'undo'); await T.W(6500); const a = app.game.history().length === n - 1; await T.click('panel', 'auto'); const off = !app.auto; await T.click('panel', 'auto'); return [a, off, app.auto]; });
   console.log(back.every(Boolean) ? 'ok     Zug zurück bleibt zurück, Schalter geht' : 'FEHLER Zug zurück / Schalter ' + back);
-  times.sort((a, b) => a - b); console.log(`Automatik ${arg.theme || 'wood'}: ${good}/${good + bad} Züge von selbst erkannt, Wartezeit Median ${(times[times.length >> 1] / 1000).toFixed(1)} s, längste ${(times.at(-1) / 1000).toFixed(1)} s`); if (logs.length) console.log([...new Set(logs)].slice(0, 6)); process.exit(0);
+  times.sort((a, b) => a - b); console.log(`Automatik ${arg.theme || 'wood'}: ${good}/${good + bad} Züge von selbst erkannt, Wartezeit Median ${(times[times.length >> 1] / 1000).toFixed(1)} s, längste ${(times.at(-1) / 1000).toFixed(1)} s`); console.log('Rahmenfehler (mm, schlechteste Ecke):', frame.map((x) => x.toFixed(0)).join(' ')); if (logs.length) console.log([...new Set(logs)].slice(0, 6)); process.exit(0);
 }
 const line = (arg.moves || 'e4 e5 Nf3 Nc6 Bc4 Bc5 c3 Nf6 d4 exd4 cxd4 Bb4+ Nc3 Nxe4 O-O Bxc3 d5 Bf6 Re1 Ne7 Rxe4 d6 Bg5 Bxg5 Nxg5 h6').split(' '), step = +(arg.step || 2), g = new Chess(); let ok = 0, ask = 0, n = 0;
 for (let i = 0; i < line.length; i += step) {
@@ -60,6 +62,7 @@ if (arg.ui) {
   const st = () => page.evaluate(() => app.state + ' | ' + (app.msg?.text || '') + ' | ' + app.game.fen()), check = (n, c) => console.log(c ? 'ok    ' : 'FEHLER', n);
   await page.evaluate(() => { T.sq = async (n) => { const i = 'abcdefgh'.indexOf(n[0]), r = n[1] - 1, { B, S, THREE } = SIM; await T.aim(new THREE.Vector3((i - 3.5) * S, 0, (3.5 - r) * S).applyMatrix4(B.matrixWorld)); await T.trig(1); await T.trig(0); }; });
   const before = await page.evaluate(() => app.game.fen());
+  if (arg.v) console.log(await page.evaluate(async () => { const o = []; for (const n of ['h2', 'h3']) { await T.sq(n); o.push(n + ': gewählt ' + app.pick + ', gemeint ' + app.hands.map((h) => h.aim?.square ?? h.aim?.button?.id) + ', ' + app.state + ', ' + app.msg?.text); } await T.idle(); await T.click('panel', 'undo'); await T.idle(); return o.join('\n'); }));
   await page.evaluate(async () => { await T.sq('h2'); await T.sq('h3'); await T.idle(); }); check('Zug per Tippen', (await page.evaluate(() => app.game.history().at(-1))) === 'h3');
   await page.evaluate(async () => { await T.click('panel', 'undo'); await T.idle(); }); check('Zug zurück', (await page.evaluate(() => app.game.fen())) === before);
   await page.evaluate(async () => { await T.sq('h2'); await T.sq('h5'); }); check('Unerlaubter Zug wird abgelehnt', (await st()).includes('nicht erlaubt') && (await page.evaluate(() => app.game.fen())) === before);
@@ -69,6 +72,6 @@ if (arg.ui) {
   await page.evaluate(async () => { await T.sq('a7'); await T.sq('a8'); }); check('Umwandlung fragt nach', (await st()).startsWith('promo')); await shot('umwandlung');
   await page.evaluate(async () => { await T.click('panel', 'promo', 'n'); await T.idle(); }); check('Umwandlung in Springer', (await page.evaluate(() => app.game.fen())).startsWith('N5k1/'));
   check('Nach Remis: Neue Partie', (await page.evaluate(async () => { await T.click('panel', 'new'); return app.game.fen(); })).startsWith('rnbqkbnr/pppppppp/8'));
-  await page.evaluate(async () => { app.camera.stream.getTracks().forEach((t) => t.stop()); navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('nein', 'NotAllowedError'); }; await T.click('panel', 'analyse'); await T.W(300); }); check('Gesperrte Kamera wird erklärt', (await st()).includes('Kamera ist gesperrt')); await shot('kamera');
+  await page.evaluate(async () => { app.camera.stream.getTracks().forEach((t) => t.stop()); navigator.mediaDevices.getUserMedia = async () => { throw new DOMException('nein', 'NotAllowedError'); }; await T.click('panel', 'analyse'); await T.W(300); }); check('Gesperrte Kamera wird erklärt', (await st()).startsWith('camhelp') && (await page.evaluate(() => app.camFail.kind)) === 'denied'); await shot('kamera');
 }
 console.log(`${arg.theme || 'wood'} ${black ? 'Schwarz' : 'Weiß'}: ${ok}/${n} Schritte richtig, ${ask} Nachfragen`); if (logs.length) console.log('KONSOLE', [...new Set(logs)].slice(0, 12)); await br.close(); srv.close(); process.exit(0);

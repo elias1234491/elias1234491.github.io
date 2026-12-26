@@ -39,7 +39,12 @@ function shootCam() { const l = new THREE.Matrix4().makeRotationFromEuler(new TH
 const tick = window.simTick = () => shootCam();
 // Durchsicht aus genau dem Auge, das der Simulator zeigt
 window.simRoom = () => { const c = app.renderer.xr.getCamera().cameras[0]; if (c) { eye.matrixAutoUpdate = false; eye.matrix.copy(c.matrixWorld); eye.projectionMatrix.copy(c.projectionMatrix); eye.projectionMatrixInverse.copy(c.projectionMatrix).invert(); eye.matrixWorld.copy(c.matrixWorld); eye.matrixWorldInverse.copy(c.matrixWorld).invert(); eye.matrixWorldAutoUpdate = false; } view.render(room, eye); }; tick();
-let camTimer; navigator.mediaDevices.getUserMedia = async (c) => { window.simConstraints = c; camTimer ||= setInterval(tick, 180); return out.captureStream(10); };
+let camTimer; window.simCam = q.get('cam') || 'ok'; // ok | virtual = nur „Virtuelle Kameras“ erlaubt, wie nach dem voreingestellten Haken der Quest
+const front = { kind: 'videoinput', label: 'camera 0, facing front', deviceId: 'front' }, back = [1, 2].map((i) => ({ kind: 'videoinput', label: `camera ${i}, facing back`, deviceId: 'back' + i }));
+navigator.mediaDevices.enumerateDevices = async () => (window.simCam === 'ok' ? [front, ...back] : [front]);
+navigator.mediaDevices.getUserMedia = async (c) => { window.simConstraints = c; if (window.simCam === 'denied') throw new DOMException('Permission denied', 'NotAllowedError'); if (window.simCam !== 'ok') { const e = new Error('Overconstrained'); e.name = 'OverconstrainedError'; throw e; } camTimer ||= setInterval(tick, 180); return out.captureStream(10); };
+// Im echten Headset malt der Browser die Seite während AR nicht: dann meldet sich requestVideoFrameCallback nie
+if (q.get('nopaint')) HTMLVideoElement.prototype.requestVideoFrameCallback = () => 0;
 window.SIM = { dev, B, S, TOP, setFen, room, THREE, out, sun };
 setFen('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR'); dev.position.set(0, 1.26, .08);
 await document.fonts.load('700 40px Figtree'); if (q.get('single')) { // die gebaute Einzeldatei statt der Quelldateien prüfen

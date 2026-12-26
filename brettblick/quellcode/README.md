@@ -32,3 +32,9 @@ Der Ordner ist die fertige Website (braucht https). `npm run build` packt alles 
 
 ## Lizenz
 GPL-3.0, weil Stockfish enthalten ist. Weitere Lizenzen liegen in `vendor/`.
+
+## Kamera freigeben
+
+Die Quest erlaubt dem Browser zuerst nur „Virtuelle Kameras“. Zum Brettsehen braucht die App die **Headset-Kameras** (Headset cameras), entweder im Kamera-Fenster anhaken oder später unter Einstellungen > Datenschutz und Sicherheit > Browser einschalten. Nur Quest 3 und 3S.
+
+Ohne Kamera geht es auch: Figur antippen, dann das Zielfeld. Das klappt auf dem echten Brett, mit gedrückter Taste ziehen, mit der Controller-Spitze berühren oder auf dem kleinen Brett der Tafel. `node tests/tap.mjs` prüft alle diese Wege.

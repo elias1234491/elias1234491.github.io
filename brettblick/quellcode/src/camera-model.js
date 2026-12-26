@@ -5,9 +5,18 @@
 import { cornersToH, hToCorners, refineBoard, refineAround, gridQuality, shrink } from './vision.js';
 
 // Startwerte (ungefähr). f relativ zur Bildbreite, Winkel in Radiant.
-export const DEFAULT_CAM = { f: 0.68, yaw: 0, pitch: -0.19, roll: 0, tx: -0.032, ty: -0.017, tz: -0.06 };
-const KEYS = ['f', 'yaw', 'pitch', 'roll', 'tx', 'ty', 'tz'];
-const SIGMA = { f: 0.12, yaw: 0.06, pitch: 0.1, roll: 0.03, tx: 0.012, ty: 0.012, tz: 0.012 };
+// Quest 3S laut Messungen anderer: 73° Bildwinkel, Linse 3 cm neben, 1,3 cm unter und 7,5 cm vor der Kopfmitte, 6° nach unten geneigt.
+export const DEFAULT_CAM = { f: 0.675, yaw: 0, pitch: -0.13, roll: 0, tx: -0.032, ty: -0.015, tz: -0.068 };
+const CAM_KEYS = ['f', 'yaw', 'pitch', 'roll', 'tx', 'ty', 'tz'];
+const CAM_SIGMA = { f: 0.06, yaw: 0.04, pitch: 0.07, roll: 0.025, tx: 0.01, ty: 0.01, tz: 0.014 };
+// Wie weit das echte Brett vom gezogenen Viereck abweichen darf: Lage (m), Drehung (rad), Größe (Anteil)
+const BOARD = ['dx', 'dy', 'dz', 'turn', 'size'], BSIGMA = { dx: 0.008, dy: 0.006, dz: 0.008, turn: 0.022, size: 0.022 };
+export const NO_SHIFT = { dx: 0, dy: 0, dz: 0, turn: 0, size: 0 };
+
+/** Ecken im Brettsystem (Mitte = Ursprung) nach der Korrektur. */
+export const shiftCorners = (ref, s) => ref.map(([x, y, z]) => { const k = Math.exp(s.size), c = Math.cos(s.turn) * k, n = Math.sin(s.turn) * k; return [c * x + n * z + s.dx, y + s.dy, -n * x + c * z + s.dz]; });
+const toHead = (m, [x, y, z]) => [m[0] * x + m[4] * y + m[8] * z + m[12], m[1] * x + m[5] * y + m[9] * z + m[13], m[2] * x + m[6] * y + m[10] * z + m[14]];
+export const headCorners = (view, ref, s = NO_SHIFT) => shiftCorners(ref, s).map((p) => toHead(view, p));
 
 export function projectHead(cam, p, w, h) {
   let x = p[0] - cam.tx, y = p[1] - cam.ty, z = p[2] - cam.tz, t;
@@ -23,14 +32,20 @@ export function predictH(cam, corners, w, h) {
   return c.every(Boolean) ? cornersToH(c) : null;
 }
 
-/** Passt die Kamerawerte an gemessene Brettecken an. obs: [{ corners (Kopf, m), px (Pixel), w, h }] */
-export function fitCamera(obs, start = DEFAULT_CAM) {
-  const prior = { ...start }, cam = { ...start };
+/**
+ * Passt die Kamerawerte an gemessene Brettecken an. obs: [{ corners (Kopf, m), px (Pixel), w, h }]
+ * Mit { view, ref } statt corners wird die Lage des echten Bretts mitbestimmt: Aus verschiedenen Blickwinkeln
+ * lässt sich trennen, ob die Kamera anders sitzt oder das Viereck ungenau gezogen war.
+ */
+export function fitCamera(obs, start = DEFAULT_CAM, { tight = 1, loose = 1 } = {}) {
+  const joint = !!obs[0]?.view, KEYS = joint ? [...CAM_KEYS, ...BOARD] : CAM_KEYS, SIGMA = {};
+  for (const k of CAM_KEYS) SIGMA[k] = CAM_SIGMA[k] * tight; for (const k of BOARD) SIGMA[k] = BSIGMA[k] * loose;
+  const prior = { ...NO_SHIFT, ...start }, cam = { ...prior };
   const residuals = (c) => {
     const r = KEYS.map((k) => (c[k] - prior[k]) / SIGMA[k]);
     for (const o of obs) {
       const sq = Math.hypot(o.px[0][0] - o.px[1][0], o.px[0][1] - o.px[1][1]) / 8;
-      o.corners.forEach((p, i) => { const q = projectHead(c, p, o.w, o.h) || [1e4, 1e4]; r.push((q[0] - o.px[i][0]) / sq / 0.05, (q[1] - o.px[i][1]) / sq / 0.05); });
+      (joint ? headCorners(o.view, o.ref, c) : o.corners).forEach((p, i) => { const q = projectHead(c, p, o.w, o.h) || [1e4, 1e4]; r.push((q[0] - o.px[i][0]) / sq / 0.06, (q[1] - o.px[i][1]) / sq / 0.06); });
     }
     return r;
   };
@@ -49,7 +64,16 @@ export function fitCamera(obs, start = DEFAULT_CAM) {
     }
     if (done) break;
   }
-  return cam;
+  Object.defineProperty(cam, 'cost', { value: err, enumerable: false }); return cam;
+}
+/** Linke oder rechte Kamera? Der Browser sagt es nicht verlässlich, also beide Möglichkeiten rechnen und die passendere nehmen. */
+export function fitBoth(obs) {
+  const a = fitCamera(obs), b = fitCamera(obs, { ...DEFAULT_CAM, tx: -DEFAULT_CAM.tx }); return a.cost <= b.cost ? a : b;
+}
+/** Größte Abweichung einer Beobachtung vom Modell, in Feldern. */
+export function misfit(cam, o) {
+  const sq = Math.hypot(o.px[0][0] - o.px[1][0], o.px[0][1] - o.px[1][1]) / 8;
+  return Math.max(...headCorners(o.view, o.ref, cam).map((p, i) => { const q = projectHead(cam, p, o.w, o.h); return q ? Math.hypot(q[0] - o.px[i][0], q[1] - o.px[i][1]) / sq : 9; }));
 }
 const dot = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
 function gauss(A, b) {
@@ -70,7 +94,7 @@ export function locateBoard(img, corners, cam, wide, pos) {
   if (!wide) { const H = predictH(cam, corners, w, h); if (H) starts.push([0, H]); }
   else {
     const q = gridQuality(small, predictH(cam, corners, w, h));
-    for (const tx of [cam.tx, -cam.tx]) for (let f = 0.5; f < 0.96; f *= 1.07) for (let p = -0.38; p <= 0.08; p += 0.014) for (let y = -0.13; y <= 0.131; y += 0.014) {
+    for (const tx of [cam.tx, -cam.tx]) for (let f = 0.5; f < 0.96; f *= 1.07) for (let p = -0.36; p <= 0.1; p += 0.014) for (let y = -0.13; y <= 0.131; y += 0.014) {
       const c = { ...cam, tx, f, pitch: p, yaw: y }, H = predictH(c, corners, w, h);
       if (H) starts.push([q(H) - 4 * Math.abs(Math.log(f / cam.f)), H]);
     }

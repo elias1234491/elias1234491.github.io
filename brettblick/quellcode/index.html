@@ -24,19 +24,19 @@ details{margin-top:14px;font-size:15px}pre{white-space:pre-wrap;font-size:12px;o
 <body><main><section class="text">
 <h1>Brettblick</h1>
 <p>Stockfish schaut auf dein echtes Schachbrett und zeigt dir den besten Zug direkt auf den Feldern. Für Training und Analyse mit der Quest 3 oder 3S.</p>
-<ol id="steps"><li><b>1</b>Stell die Grundstellung auf und schau auf dein Brett. Die App findet es von selbst.</li><li><b>2</b>Beweg den Kopf ein paar Sekunden langsam im Kreis. Danach liegt jede Linie genau auf dem Brett.</li><li><b>3</b>Spiel einfach los. Jeder Zug wird live gesehen, du drückst nichts.</li></ol>
+<ol id="steps"><li><b>1</b>Schau auf dein Brett. Die App findet es von selbst, auch mitten in einer Partie.</li><li><b>2</b>Beweg den Kopf ein paar Sekunden langsam im Kreis. Danach liegt jede Linie genau auf dem Brett.</li><li><b>3</b>Spiel einfach los. Jeder Zug wird live gesehen, du drückst nichts.</li></ol>
 <div id="ask" class="note" hidden><strong>Gleich fragt die Quest nach Kameras.</strong><div class="dlg" aria-hidden="true"><span class="on">Headset-Kameras<small>Headset cameras</small></span><span>Virtuelle Kameras<small>Virtual cameras</small></span></div><p>Setz den Haken bei <b>Headset-Kameras</b> und drück erst dann auf Zulassen. Am Anfang ist nur „Virtuelle Kameras“ angehakt, damit sieht die App dein Brett nicht.</p></div>
 <div id="fix" class="note" hidden><strong id="fixhead"></strong><ol><li><b>1</b>Meta-Taste drücken und die Einstellungen (Settings) öffnen.</li><li><b>2</b>Datenschutz und Sicherheit (Privacy &amp; safety), dann Browser.</li><li><b>3</b>Headset-Kameras (Headset cameras) einschalten.</li><li><b>4</b>Hierher zurück und „Kamera nochmal prüfen“ drücken.</li></ol><small id="info"></small></div>
-<div class="row"><button id="go" disabled>Wird geladen …</button><button id="alt" class="quiet" hidden>Ohne Kamera spielen</button></div><div id="status" role="status"></div><details id="log" hidden><summary>Bericht für die Fehlersuche</summary><pre id="logtext"></pre></details>
-<footer>Version 7: genauer, spielt nach dem Matt weiter, Brett drehen. Kamerabilder bleiben auf dem Headset. Stockfish 19, <a href="LICENSE">GPL-3.0</a>, <a href="https://github.com/elias1234491/elias1234491.github.io/tree/main/brettblick/quellcode">Quellcode</a>.</footer>
+<div class="row"><button id="go" disabled>Wird geladen …</button><button id="alt" class="quiet" hidden>Ohne Kamera spielen</button></div><div id="status" role="status"></div><div id="pics" class="note" hidden><strong>Hat etwas nicht geklappt?</strong><p>Hier ist ein Bild mit dem, was die Kamera beim Spielen gesehen hat. Es liegt nur auf deinem Headset. Wenn du willst, sichere es und zeig es dem, der die App baut. Schau vorher, ob etwas darauf ist, das niemand sehen soll.</p><img id="sheet" alt="Kamerabilder aus der Partie" style="width:100%;border-radius:14px"><button id="savepics" class="quiet">Bilder speichern</button></div><details id="log" hidden><summary>Bericht für die Fehlersuche</summary><pre id="logtext"></pre></details>
+<footer>Version 8: erkennt jede Figur, startet auch mitten in der Partie. Kamerabilder bleiben auf dem Headset. Stockfish 19, <a href="LICENSE">GPL-3.0</a>, <a href="https://github.com/elias1234491/elias1234491.github.io/tree/main/brettblick/quellcode">Quellcode</a>.</footer>
 </section><div class="pic" id="pic" role="img" aria-label="Schachbrett mit eingeblendetem Pfeil für den besten Zug"><video id="live" muted playsinline autoplay hidden></video><small id="cap">Simulation</small></div></main>
 <script type="module">
-const go = document.getElementById('go'), status = document.getElementById('status'); let app, cam = 'ask', old = null, version = 0; // ask = noch nicht gefragt, ok, fail
+const go = document.getElementById('go'), status = document.getElementById('status'); let sheetUrl = null, app, cam = 'ask', old = null, version = 0; // ask = noch nicht gefragt, ok, fail
 const $ = (id) => document.getElementById(id);
 const say = (t) => { status.textContent = t; };
 // Gibt es eine neuere Version? Dann gleich neu laden. Der Browser der Quest zeigt sonst lange die alte Seite. Nie, während AR läuft.
 async function fresh() {
-  if (!version || app?.renderer.xr.isPresenting || go.dataset.busy) return false;
+  if (!version || app?.renderer.xr.isPresenting || go.dataset.busy || sheetUrl) return false; // gesammelte Bilder gingen beim Neuladen verloren
   try {
     const v = (await (await fetch('version.json?t=' + Date.now(), { cache: 'no-store' })).json()).version; if (!(v > version) || app?.renderer.xr.isPresenting || go.dataset.busy) return false;
     if (sessionStorage.getItem('brettblick-neu') === String(v)) return false; sessionStorage.setItem('brettblick-neu', v); location.replace(location.pathname + '?v=' + v); return true;
@@ -49,7 +49,7 @@ async function boot() {
   if (!navigator.xr || !(await navigator.xr.isSessionSupported('immersive-ar').catch(() => false))) return stop('Öffne diese Seite im Browser deiner Quest 3. Hier gibt es keinen AR-Modus.');
   await document.fonts.load('700 40px Figtree');
   const { App, noCameraHeadset, VERSION } = window.BRETTBLICK?.app || await import('./src/main.js'); app = new App(); window.brettblick = app; version = VERSION; setInterval(fresh, 60000); document.addEventListener('visibilitychange', () => { if (!document.hidden) fresh(); }); if (await fresh()) return; old = noCameraHeadset();
-  app.onEnd = () => { cam = 'ask'; check(); $('log').hidden = false; $('logtext').textContent = app.report; fresh(); };
+  app.onEnd = () => { cam = 'ask'; check(); $('log').hidden = false; $('logtext').textContent = app.report; pictures().then(fresh); };
   // Schon einmal erlaubt? Dann gleich nachsehen, ob wirklich die richtige Kamera kommt
   if ((await navigator.permissions?.query({ name: 'camera' }).catch(() => null))?.state === 'granted') await check(); else show();
   // Zurück aus den Einstellungen: von selbst noch einmal prüfen
@@ -71,6 +71,9 @@ async function check() {
   if (check.busy) return; check.busy = true; go.disabled = true; go.textContent = 'Kamera wird geprüft …'; say('');
   cam = (await app.findCamera()) ? 'ok' : 'fail'; check.busy = false; show(); if (cam === 'ok') say('Die Kamera geht. Du kannst starten.');
 }
+// Kamerabilder der letzten Partie zeigen und auf Wunsch sichern
+async function pictures() { const b = await app.album().catch(() => null); if (sheetUrl) URL.revokeObjectURL(sheetUrl); sheetUrl = b && URL.createObjectURL(b); $('pics').hidden = !b; if (b) $('sheet').src = sheetUrl; }
+$('savepics').onclick = () => { const a = document.createElement('a'); a.href = sheetUrl; a.download = 'brettblick-bilder.jpg'; document.body.append(a); a.click(); a.remove(); $('savepics').textContent = 'Gespeichert (bei Downloads)'; };
 const start = async (manual) => { go.disabled = true; go.dataset.busy = 1; $('live').srcObject = null; say(''); try { await app.enter({ manual }); } catch (e) { show(); say(await why(e)); } finally { delete go.dataset.busy; } };
 const stop = (t) => { go.textContent = 'Nicht verfügbar'; say(t); };
 // Erst Kamera, dann AR: Der Browser braucht für den AR-Start einen frischen Klick

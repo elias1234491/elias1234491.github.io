@@ -1,18 +1,18 @@
 // Der Schiedsrichter: führt die Partie und entscheidet, wann ein gelesenes Bild als Zug gilt. Kennt weder Kamera noch Brille, darum gut prüfbar.
 // Oberste Regel: Es gibt keine Sackgasse. Passt etwas nicht, sucht er immer gründlicher, bis Brett und Partie wieder übereinstimmen.
 import { Chess, validateFen } from '../vendor/chess.js';
-import { posOf, START } from './tracker.js';
+import { posOf, START, hangs } from './tracker.js';
 
 export { START };
 export const place = (fen) => fen.split(' ')[0];
 const MARGIN = 2, QUALITY = 0.45, FILES = 'abcdefgh', sq = (i) => FILES[i & 7] + ((i >> 3) + 1), NAMES = { p: 'Bauer', n: 'Springer', b: 'Läufer', r: 'Turm', q: 'Dame', k: 'König' };
-const flipped = (fen) => { const p = fen.split(' '); p[1] = p[1] === 'w' ? 'b' : 'w'; p[3] = '-'; const f = p.join(' '); return validateFen(f).ok ? f : null; };
+export const flipped = (fen) => { const p = fen.split(' '); p[1] = p[1] === 'w' ? 'b' : 'w'; p[3] = '-'; const f = p.join(' '); return validateFen(f).ok ? f : null; };
 
 export class Referee {
   constructor() { this.older = []; this.usual = 1; this.over = false; this.rejected = new Map(); this.start(START); }
   start(fen) { this.older = []; this.game = new Chess(fen); this.startFen = fen; this.rejected.clear(); this.fresh(); }
   /** Neues Hinsehen: alles vergessen, was sich auf die letzten Bilder bezieht. Die Partie bleibt. */
-  fresh() { this.seen = this.doubt = null; this.stuckAt = this.stirAt = this.calmAt = this.calmN = this.vague = this.looks = this.offAt = this.paleAt = 0; this.learn = false; this.deepNext = 0; this.found = []; this.#recount(); }
+  fresh() { this.seen = this.doubt = null; this.stuckAt = this.stirAt = this.calmAt = this.calmN = this.vague = this.looks = this.offAt = this.paleAt = 0; this.learn = false; this.deepNext = 0; this.found = []; this.votes = this.hunch = null; this.#recount(); }
   #recount() { this.tally = { all: 0, by: new Map() }; }
   /** Zug zurücknehmen und nicht gleich wieder erkennen. Nach einem Neubeginn geht es zur Stellung davor. */
   undo() {
@@ -39,6 +39,16 @@ export class Referee {
     return { fen, maxPlies: this.vague > 4 ? 3 : 2, back: this.#before(), flip: this.game.inCheck() ? null : flipped(fen), sure: this.doubt === fen, deep, free: !deep ? 0 : stuck > 6000 ? 6 : stuck > 2000 ? 2 : 0, extra: deep ? [] : this.found };
   }
 
+  /** Wer am Zug ist, bestimmt nur der Mensch oder ein echter Zug. Liefert false, wenn das nicht geht (der andere König stünde im Schach). */
+  setTurn(color) {
+    if (this.game.turn() === color) return true; const f = flipped(this.game.fen()); if (!f || hangs(f)) return false; this.#replace(f); this.fresh(); this.over = false; return true;
+  }
+  /** Was sagt das Figuren-Netz zu dieser Änderung? Mittel der letzten Bilder, die dasselbe zeigen. null: Es gibt kein Urteil. */
+  #eye(key, b) {
+    if (!b.net) return null; if (this.votes?.key !== key) this.votes = { key, list: [] }; const l = this.votes.list; if (!b.net.covered) { l.push(b.net); if (l.length > 4) l.shift(); }
+    return { covered: b.net.covered, n: l.length, v: l.length ? l.reduce((x, y) => x + y.least, 0) / l.length : 0, mean: l.length ? l.reduce((x, y) => x + y.mean, 0) / l.length : 0, low: l.length ? Math.min(...l.map((x) => x.least)) : 0 };
+  }
+
   /**
    * Ein gelesenes Bild. Antwort: { text, good } für die Anzeige, dazu je nach Lage
    * take: { text, tag } ein Zug wurde übernommen, idle: alles wie bekannt, learn: Farben nachlernen (Gewicht), ask: Kandidaten zur Auswahl, soon: gleich noch einmal hinsehen.
@@ -54,6 +64,11 @@ export class Referee {
     const rest = this.calmN >= 4 && now - this.calmAt > 900, strong = b.margin >= 5 && b.overLifted >= 5 && b.arrival >= 4 && w1 < 1.35 && w3 < 1.05 && r.quality > 0.92 * usual;
     if (!calm || half || (!news && clean && free)) this.stuckAt = 0; else this.stuckAt ||= now; const stuck = this.stuckAt ? now - this.stuckAt : 0;
     const say = (text, more = {}) => ({ text, good: true, ...more }), wait = () => { this.vague++; return say(now - this.stirAt < 900 ? 'Du ziehst gerade …' : this.over ? 'Stell neu auf, dann geht es weiter' : stuck > 5000 ? 'Unklar bei ' + b.where.map(sq).join(' und ') : 'Ich schaue genau hin …'); };
+    // Das Netz sieht einen erlaubten Zug, und zwar mehrmals hintereinander, ohne Hand davor. Das gilt auch, wenn die Farben gerade nicht passen.
+    const g = r.guess; if (g && calm && !r.covered && g.margin > 2 && !this.rejected.has(place(g.fen)) && !this.#mayCastle(g)) {
+      this.hunch = this.hunch?.fen === g.fen ? { ...this.hunch, n: this.hunch.n + 1 } : { fen: g.fen, n: 1, at: now }; const same = !b.tag && place(b.fen) === place(g.fen);
+      if (this.hunch.n >= (same ? 2 : g.moves.length > 1 ? 6 : 4) && now - this.calmAt > (same ? 200 : 900)) return this.#take({ ...g, tag: '', from: fen }, null);
+    } else if (!g) this.hunch = null;
     // Alle Felder passen gleichmäßig schlecht: Das Licht ist auf einmal ganz anders. Farben neu lernen, die Partie bleibt.
     if (r.quality < 0.5 && calm && w1 < 2.3 && w1 - w4 < 0.7) { if (now - (this.paleAt ||= now) > 2500) { this.paleAt = 0; return { text: 'Ich lerne das Licht neu …', good: false, relearn: true }; } } else this.paleAt = 0;
     // Seit vielen Sekunden Ruhe, aber fast kein Feld passt: Dann sitzt das Gitter falsch. Brett neu suchen, die Partie bleibt.
@@ -70,6 +85,12 @@ export class Referee {
       return stuck > 5000 && this.stuckAt ? wait() : say(this.over ? 'Stell neu auf, dann geht es weiter' : 'Live: ich sehe dein Brett', { idle: true, learn });
     }
     const key = place(b.fen) + (b.turn ? '/' : ''); if (this.rejected.has(key)) { const t = this.rejected.get(key) || now; if (now - t > 15000) this.rejected.delete(key); else this.rejected.set(key, t); return say('Live: ich sehe dein Brett'); }
+    // Das Netz erkennt Figuren an ihrer Form. Sieht es die Änderung nicht, war es Schatten, Arm oder Wackeln: dann gibt es keinen Zug.
+    const eye = this.#eye(key, b); if (eye?.covered) { this.seen = null; return say('Du ziehst gerade …', { soon: true }); }
+    // Steht eine Figur davor, ist das Netz unsicher. Passen dafür alle Farben makellos, genügt es, wenn es nicht widerspricht.
+    const vivid = b.margin > 6 && b.arrival > 6 && b.overLifted > 6 && w1 < 1.1 && w3 < 0.95 && r.quality > 0.93 * usual;
+    if (eye && (vivid ? eye.v < -0.5 && eye.mean < 0.3 : eye.v < (b.tag ? 1 : 0.4))) { if (!calm) this.seen = null; this.vague++; if (stuck > 4000 && eye.n >= 4 && eye.v < -1.5) this.seen = null; return say(stuck > 1500 ? 'Live: ich sehe dein Brett' : 'Ich schaue genau hin …', { soon: true, unsure: stuck > 6000 }); }
+    const known = eye && (vivid ? eye.v > -0.3 || eye.mean > 0.8 : eye.v > 2.2 && eye.low > 0.8);
     // Alle 64 Felder passen makellos und genau ein Zug erklärt das Bild: Dann ist keine Hand mehr da, ein Blick genügt
     if (!b.tag && b.moves.length === 1 && b.margin > 10 && b.arrival > 8 && b.overLifted > 8 && w1 < 1 && w3 < 0.8 && r.quality > 0.95 * usual && !r.hidden.length && !this.#mayCastle(b)) return this.#take(b, null);
     if (!calm && !(strong && free)) { this.seen = null; this.vague++; return say('Du ziehst gerade …', { soon: true }); }
@@ -78,6 +99,13 @@ export class Referee {
     const lifted = b.tag === 'frei' && b.changes.some((c) => c.to < 0), big = b.tag === 'frei' && (lifted || b.changes.length > 2);
     // Zweimal hintereinander dasselbe, ohne Hand, Figur angekommen, kein Feld unerklärt: gilt. Alles Ungewöhnliche braucht mehr Bilder und mehr Ruhe,
     // denn eine falsche Stellung ist schlimmer als eine Sekunde Warten.
+    // Klar gesehen, und kein anderer Zug kommt in Frage
+    if (known && calm && !b.tag && free && b.moves.length === 1 && b.margin >= MARGIN && eye.n >= 2 && n >= 2 + (this.#mayCastle(b) ? 5 : 0) && b.arrival >= 1) return this.#take(b, null);
+    // Mehrere Züge verpasst: Das Netz sieht jedes geänderte Feld genau so und sonst nirgends etwas Neues. Dann ist es nicht geraten.
+    const bad = r.belief?.bad || [], whole = known && bad.length >= diff.size - 1 && bad.every((i) => diff.has(i));
+    if (whole && calm && !b.tag && free && clean && b.moves.length > 1 && b.margin >= 1.5 && b.arrival >= 1 && eye.n >= 3 && n >= 3 && still > 800) return this.#take(b, null);
+    // Zwei Züge derselben Farbe: Das Brett zeigt es, aber wer dran ist, ändert sich nie ohne Nachfrage
+    if (b.tag === 'flip') return say('Hat jemand zweimal gezogen?', { soon: true, ask: there && calm && clean && n >= 5 && still > 2000 && b.margin >= 3 && (!eye || known) });
     if (there && calm) {
       if (b.tag === 'frei') { if (!big && clean && free && b.margin >= 4 && n >= 6 && still > (b.changes.length > 1 ? 5000 : 2500)) return this.#take(b, null); }
       else if (b.tag) { if (b.margin >= 4 && (free && clean ? n >= 3 && still > 500 : free && rest && even && w1 < 2.4 && n >= 8)) return this.#take(b, null); }
@@ -118,7 +146,7 @@ export class Referee {
     }
     this.play(b.moves); this.doubt = doubt; this.over = false; return { text: 'Live: ich sehe dein Brett', good: true, soon: true, take: { tag: t, text: text || 'Gesehen: ' + says(b.moves), odd: t === 'frei' } };
   }
-  play(moves) { for (const m of moves) this.game.move(m); this.seen = this.doubt = null; this.vague = this.stuckAt = 0; this.learn = true; this.found = []; this.#recount(); }
+  play(moves) { for (const m of moves) this.game.move(m); this.seen = this.doubt = null; this.vague = this.stuckAt = 0; this.learn = true; this.found = []; this.hunch = null; this.#recount(); }
 }
 /** Züge auf Deutsch: Springer = S, Läufer = L, Turm = T, Dame = D. */
 export const de = (san) => san.replace(/[NBRQ]/g, (c) => ({ N: 'S', B: 'L', R: 'T', Q: 'D' })[c]);

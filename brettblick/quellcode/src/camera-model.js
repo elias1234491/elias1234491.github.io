@@ -104,6 +104,12 @@ export function fitCamera(obs, start = DEFAULT_CAM, { tight = 1, loose = 1, fine
   }
   Object.defineProperty(cam, 'cost', { value: err, enumerable: false }); Object.defineProperty(cam, 'sd', { value: sd, enumerable: false }); return cam;
 }
+/** Kreuzungen, die viel weiter danebenliegen als üblich, sind keine: Dort steht eine Figur davor. Sie zählen beim Rechnen nicht mit. */
+export function sift(obs, cam, lim = 3) {
+  const per = obs.map((o) => { if (!o.pts || !o.view) return null; const V = viewAt(o, cam), e = o.pts.map(([x, y, u, v]) => { const q = projectHead(cam, toHead(V, shiftOne([(x - 4) * o.cell, 0, (4 - y) * o.cell], cam)), o.w, o.h) || [1e4, 1e4]; return [q[0] - u, q[1] - v]; }), a = e.reduce((s, q) => s + q[0], 0) / e.length, b = e.reduce((s, q) => s + q[1], 0) / e.length; return e.map((q) => Math.hypot(q[0] - a, q[1] - b)); });
+  const all = per.flatMap((e) => e || []).sort((a, b) => a - b), most = lim * (all[all.length >> 1] || 0); if (!most) return obs;
+  return obs.map((o, i) => { if (!per[i]) return o; const pts = o.pts.filter((_, j) => per[i][j] < most); return pts.length === o.pts.length ? o : pts.length >= 6 ? { ...o, pts } : null; }).filter(Boolean);
+}
 /** Linke oder rechte Kamera? Der Browser sagt es nicht verlässlich, also beide Möglichkeiten rechnen und die passendere nehmen. */
 export function fitBoth(obs, freedom = {}, from = DEFAULT_CAM) {
   const r = { ...freedom, rough: true }, a = fitCamera(obs, from, r), b = fitCamera(obs, { ...from, tx: -from.tx }, r); return fitCamera(obs, a.cost <= b.cost ? from : { ...from, tx: -from.tx }, { ...freedom, warm: a.cost <= b.cost ? a : b });
@@ -111,20 +117,22 @@ export function fitBoth(obs, freedom = {}, from = DEFAULT_CAM) {
 /**
  * Wo im Raum liegt ein Brett, dessen Ecken im Bild bekannt sind? Waagrecht, sonst frei. Aus einem Bild allein ist nicht zu sagen, ob es
  * klein und nah oder groß und fern ist: Ohne bekannte Feldgröße gilt der Mittelwert aus üblicher Feldgröße und üblicher Kopfhöhe.
- * Liefert { m: Matrix Brett -> System von view, cell: Feldbreite in m }.
+ * table: Höhe der Brettfläche, falls bekannt. Liefert { m: Matrix Brett -> System von view, cell: Feldbreite in m }.
  */
-export function layBoard(px, view, cam, w, h, cell = 0, floor = false) {
+export function layBoard(px, view, cam, w, h, cell = 0, floor = false, table = null) {
   const G = inv3(groundH(cam, view, w, h)), c = px.map((p) => apply(G, p[0], p[1])), side = (Math.hypot(c[0][0] - c[1][0], c[0][1] - c[1][1]) + Math.hypot(c[2][0] - c[3][0], c[2][1] - c[3][1])) / 2, r = side / 8;
   if (!(r > 0.01 && r < 0.6)) return null; let up = cell ? cell / r : Math.sqrt(0.047 / r * 0.5), sure = 0.25;
   // Kamerastandort im System von view: Kopf + Versatz der Linse
   const at = [0, 1, 2].map((i) => view[i * 4] * (cam.tx - view[12]) + view[i * 4 + 1] * (cam.ty - view[13]) + view[i * 4 + 2] * (cam.tz - view[14]));
+  // Dasselbe Brett auf demselben Tisch: Die Höhe ist schon genau bekannt und muss nicht aus einem Bild geschätzt werden
+  let flat = false; if (cell && table !== null) { const u = at[1] - table; if (u > 0.1 && Math.abs(r * u / cell - 1) < 0.1) { up = u; flat = true; } }
   if (!cell && floor) {
     // Höhe über dem Boden ist bekannt: Tisch, Couchtisch oder Boden? Es zählt, wobei eine übliche Feldgröße herauskommt.
     let best = null; for (const [y, sy, w0] of [[0.765, 0.04, 0], [0.46, 0.06, 1.5], [0.02, 0.03, 1.5]]) { const u = at[1] - y; if (u < 0.15) continue; const cost = w0 + ((Math.log(r * u / 0.049)) / 0.22) ** 2; if (!best || cost < best[0]) best = [cost, u, sy / u]; }
     if (best && best[0] < 5) { up = best[1]; sure = Math.max(0.06, best[2] * 1.3); }
   }
   const s = r * up, x = (c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4, z = (c[0][1] + c[1][1] + c[2][1] + c[3][1]) / 4, a = Math.atan2(-(c[1][1] - c[0][1] + c[2][1] - c[3][1]), c[1][0] - c[0][0] + c[2][0] - c[3][0]), co = Math.cos(a), si = Math.sin(a);
-  return { m: [co, 0, -si, 0, 0, 1, 0, 0, si, 0, co, 0, at[0] + x * up, at[1] - up, at[2] + z * up, 1], cell: s, sure };
+  return { m: [co, 0, -si, 0, 0, 1, 0, 0, si, 0, co, 0, at[0] + x * up, at[1] - up, at[2] + z * up, 1], cell: s, sure, flat };
 }
 /**
  * Wie unwahrscheinlich ist diese Kamera? Die Linse sitzt fest im Headset, ein paar Zentimeter vor der Kopfmitte. Kommt beim Einmessen etwas ganz

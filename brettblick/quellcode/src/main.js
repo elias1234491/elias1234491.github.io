@@ -9,9 +9,10 @@ import { cornersToH } from './vision.js';
 import { NO_SHIFT, refOf, oddness } from './camera-model.js';
 import { Referee, START, place } from './referee.js';
 import { hangs } from './tracker.js';
+import { fenOf, turns } from './belief.js';
 
 const MIN_MARGIN = 2, MIN_QUALITY = 0.45, MIN_GRID = 0.5, AUTO_MS = 100;
-export const VERSION = 7;
+export const VERSION = 8;
 const sqName = (s) => 'abcdefgh'[s & 7] + ((s >> 3) + 1), sqIndex = (n) => 'abcdefgh'.indexOf(n[0]) + (n[1] - 1) * 8;
 const posOf = (fen) => { const o = new Array(64).fill('.'); fen.split(' ')[0].split('/').forEach((row, r) => { let f = 0; for (const c of row) { if (c >= '1' && c <= '8') f += +c; else o[(7 - r) * 8 + f++] = c; } }); return o; };
 const NAME = { p: 'Bauer', n: 'Springer', b: 'Läufer', r: 'Turm', q: 'Dame', k: 'König' };
@@ -222,7 +223,7 @@ export class App {
     this.anchor?.delete?.(); this.anchor = null; this.wantAnchor = true; this.calibrated = false; this.relearn = true; this.lost = this.fails = 0; this.judge.fresh(); this.nextAuto = 0; this.vision.call('init').catch(console.warn);
   }
   /** Von vorn: Brett selbst suchen. Die laufende Partie bleibt. */
-  #seek() { this.base = null; this.anchor?.delete?.(); this.anchor = null; this.calibrated = false; this.relearn = true; this.lost = this.fails = 0; this.judge.fresh(); this.judge.usual = 1; this.nextAuto = 0; this.manual = false; this.board.hint([]); this.board.live(false); this.vision.call('init', { camera: loadCam(), size: loadSize() }).catch(console.warn); this.#set('search'); }
+  #seek() { this.base = null; this.anchor?.delete?.(); this.anchor = null; this.calibrated = false; this.relearn = true; this.lost = this.fails = 0; this.judge.fresh(); this.judge.usual = 1; this.nextAuto = 0; this.manual = false; this.held = false; this.scan = null; this.board.hint([]); this.board.live(false); this.vision.call('init', { camera: loadCam(), size: loadSize() }).catch(console.warn); this.#set('search'); }
   #follow(f) {
     if (!this.base || ['search', 'place', 'adjust'].includes(this.state)) return; const ref = this.renderer.xr.getReferenceSpace();
     if (this.wantAnchor) {
@@ -284,37 +285,66 @@ export class App {
     else if (id === 'side') { this.white = !this.white; this.#orient(); this.draw(); }
     else if (id === 'analyse') this.analyse();
     else if (id === 'turn') this.turnBoard();
-    else if (id === 'undo') { this.judge.undo(); this.msg = null; this.#evaluate(); }
+    else if (id === 'undo') { this.#note('Zurückgenommen'); this.vision.call('mark', { fen: this.game.fen(), text: 'FALSCH, zurückgenommen' }).catch(() => {}); this.judge.undo(); this.msg = null; this.#evaluate(); }
     else if (id === 'auto') { this.auto = !this.auto; this.nextAuto = 0; try { localStorage.setItem('brettblick-auto', this.auto ? '1' : '0'); } catch { /* egal */ } this.#say(this.auto ? 'Live an: Ich sehe jeden Zug von selbst.' : 'Live aus: Drück nach jedem Zug Analysieren.', 'good'); }
     else if (id === 'more') this.#set('menu');
-    else if (id === 'back') this.#set('play');
+    else if (id === 'back') { if (this.scan && this.calibrated) this.vision.call('excuse', { fen: this.game.fen() }).catch(() => {}); this.scan = null; this.quiet = performance.now(); this.#set('play'); }
     else if (id === 'new') { this.#newGame(START); this.#showLines(null); if (this.manual) this.#byHand(); else this.#set('play', { text: this.#startHint(), tone: 'soft' }); }
     else if (id === 'recal') { saveCam(null); this.#fix(); this.#set('play'); this.analyse(); }
-    else if (id === 'edit') { this.setup = posOf(this.game.fen()); this.brush = 'P'; this.#set('edit'); }
+    else if (id === 'edit') { this.setup = posOf(this.game.fen()); this.brush = null; this.spot = null; this.scan = null; this.#set('edit'); }
+    else if (id === 'reread') this.#reread();
+    else if (id === 'who') this.#setTurn(b.data);
+    else if (id === 'wipe') { if (this.spot !== null) this.#putPiece(this.spot, '.'); else { this.brush = '.'; this.draw(); } }
     else if (id === 'sq' && this.state === 'play') { this.#tapSquare(b.data); h.from = this.pick; }
-    else if (id === 'sq') { this.setup[b.data] = this.setup[b.data] === this.brush ? '.' : this.brush; this.draw(); }
-    else if (id === 'brush') { this.brush = b.data; this.draw(); }
-    else if (id === 'clear') { this.setup.fill('.'); this.draw(); }
+    else if (id === 'sq') this.#editSquare(b.data);
+    else if (id === 'brush') { if (this.spot !== null) this.#putPiece(this.spot, b.data); else { this.brush = this.brush === b.data ? null : b.data; this.draw(); } }
+    else if (id === 'clear') { this.setup.fill('.'); this.scan = null; this.spot = null; this.draw(); }
     else if (id === 'turnw' || id === 'turnb') this.#finishEdit(id === 'turnw' ? 'w' : 'b');
+    else if (id === 'around') this.turnBoard();
     else if (id === 'cand') { const c = this.cands[b.data]; if (c.tag) this.#took(this.judge.accept(c)); else this.#apply(c.moves); }
-    else if (id === 'none') this.cands.forEach((c) => (c.moves.length || c.tag) && this.judge.reject(c.fen)), this.#set('play', { text: this.cands[0]?.tag === 'frei' ? 'Gut, ich lasse alles so.' : 'Zeig den Zug selbst: erst auf die Figur tippen, dann auf das Zielfeld.', tone: 'soft' });
+    else if (id === 'none') this.cands.forEach((c) => (c.moves.length || c.tag) && this.judge.reject(c.fen)), this.#set('play', { text: ['frei', 'flip'].includes(this.cands[0]?.tag) ? 'Gut, ich lasse alles so.' : 'Zeig den Zug selbst: erst auf die Figur tippen, dann auf das Zielfeld.', tone: 'soft' });
     else if (id === 'gridok') this.#acceptGrid();
     else if (id === 'gridno') { this.#set('play'); this.analyse(); }
     else if (id === 'corner') this.gridDrag = { h, i: b.data };
     else if (id === 'promo') this.#move({ ...this.promo, promotion: b.data });
   }
   #startHint() { const s = this.startFen === START ? 'Stell die Figuren in die Grundstellung' : 'Stell die Figuren so auf wie hier'; return s + (this.auto ? '. Dann geht es von selbst los.' : ' und drück Analysieren.'); }
-  #finishEdit(turn) {
-    let f = ''; for (let r = 7; r >= 0; r--) { let e = 0; for (let k = 0; k < 8; k++) { const c = this.setup[r * 8 + k]; if (c === '.') e++; else { if (e) f += e; e = 0; f += c; } } if (e) f += e; if (r) f += '/'; }
-    const at = (n) => this.setup[sqIndex(n)]; let cr = '';
-    if (at('e1') === 'K') { if (at('h1') === 'R') cr += 'K'; if (at('a1') === 'R') cr += 'Q'; } if (at('e8') === 'k') { if (at('h8') === 'r') cr += 'k'; if (at('a8') === 'r') cr += 'q'; }
-    const fen = `${f} ${turn} ${cr || '-'} - 0 1`, v = validateFen(fen);
-    let ok = v.ok; if (ok) { try { const g = new Chess(fen); const king = g.findPiece({ type: 'k', color: turn === 'w' ? 'b' : 'w' })[0]; ok = !g.isAttacked(king, turn); } catch { ok = false; } }
-    if (!ok) return this.#say('Diese Stellung geht nicht. Es braucht genau einen König pro Seite, und wer nicht am Zug ist, darf nicht im Schach stehen.', 'warn');
-    this.#newGame(fen); this.#set('play'); this.#evaluate();
+  // ---------- Stellung ablesen und ausbessern ----------
+  /** Feld antippen: mit gewählter Figur sofort setzen, sonst erst das Feld wählen und dann die Figur. */
+  #editSquare(s) { if (this.brush) return this.#putPiece(s, this.setup[s] === this.brush ? '.' : this.brush); this.spot = this.spot === s ? null : s; this.draw(); }
+  #putPiece(s, c) { this.setup[s] = c; if (this.scan) this.scan.fixed.set(s, c); this.spot = null; this.msg = null; this.draw(); }
+  /** Von der Kamera ablesen, was auf dem Brett steht. Geht jederzeit, auch mitten in der Partie. */
+  #reread() {
+    if (!this.camera.live || !this.base) return this.#set('play', { text: 'Dafür brauche ich die Kamera und dein Brett.', tone: 'warn' });
+    this.vision.call('forget').catch(() => {}); this.#openScan({ pos: this.game.fen() ? posOf(this.game.fen()).join('') : '.'.repeat(64), doubt: [], n: 0 });
+  }
+  #openScan(seen) { this.unread = 0; this.scan = { fixed: new Map(), n: 0, same: 0 }; this.brush = null; this.spot = null; this.setup = [...seen.pos]; this.#set('edit'); this.#showScan(seen); }
+  #showScan(seen) {
+    const k = this.scan; if (!k || !seen) return; k.n = seen.n; k.doubt = seen.doubt.filter((d) => !k.fixed.has(d.s)).map((d) => d.s); const p = [...seen.pos]; for (const [i, c] of k.fixed) p[i] = c;
+    const text = p.join(''); k.same = text === k.text ? k.same + 1 : 0; k.text = text; if (k.n >= 2) this.setup = p; k.turns = turns(text); const now = text + k.doubt + k.turns + (k.n >= 2); if (now !== k.drawn) { k.drawn = now; this.draw(); }
+    // Alles steht in der Grundstellung: Da ist klar, wer anfängt
+    if (seen.start && k.n >= 3 && k.same >= 2 && !k.fixed.size && !k.doubt.length) this.#finishEdit('w');
+  }
+  #setTurn(c) {
+    if (this.game.turn() === c) return; const name = c === 'w' ? 'Weiß' : 'Schwarz';
+    if (!this.judge.setTurn(c)) return this.#say(`${name} kann gerade nicht dran sein, der andere König steht im Schach.`, 'warn');
+    this.result = null; if (this.state === 'ask') this.#set('play'); this.msg = { text: `Jetzt ist ${name} dran.`, tone: 'good' }; this.#evaluate();
+  }
+  async #finishEdit(turn) {
+    const pos = this.setup.join(''), fen = fenOf(pos, turn), can = turns(pos), kings = [...pos].filter((c) => c === 'K').length === 1 && [...pos].filter((c) => c === 'k').length === 1;
+    if (!can.includes(turn)) return this.#say(!kings ? 'Es fehlt ein König, oder es sind zu viele. Tipp auf das Feld und dann auf den König.' : can ? `${turn === 'w' ? 'Weiß' : 'Schwarz'} kann nicht dran sein, der andere König steht im Schach.` : 'Diese Stellung geht nicht. Schau noch einmal auf die Figuren.', 'warn');
+    const live = !!this.scan; this.scan = null; await this.reading; this.#newGame(fen); this.#set('play');
+    // Gerade abgelesen: Die Kamera hat das Brett vor sich, die Farben lassen sich sofort lernen
+    if (live && this.camera.live) try { this.busy = true; let r = null; for (let i = 0; i < 9 && !r?.ok; i++) { if (i) await wait(120); r = await this.vision.call('confirm', { ...await this.#shoot(this.base, true), fen, force: i > 6 }); } this.busy = false; if (r.ok && this.game.fen() === fen) this.#ready(r, 'Alles klar. Spiel einfach weiter.'); } catch (e) { this.busy = false; console.info('Bestätigen: ' + e.message); }
+    this.#evaluate();
+  }
+  /** Brett und Stellung sind bekannt: ab jetzt wird mitgelesen. */
+  #ready(r, text) {
+    this.fails = 0; this.board.hint([]); this.loc = r; this.gridRef = Math.max(4, r.score); this.calibrated = true; this.relearn = false; this.relearnAt = 0; this.judge.fresh(); this.judge.usual = 1; this.lost = 0; if (r.show) this.#take(r.show); if (this.seat !== null && this.seat !== undefined) this.#sit();
+    this.msg = { text, tone: 'good' }; this.#live('Live: ich sehe dein Brett', true);
   }
   #tapSquare(s) {
-    if (this.state === 'edit') { this.setup[s] = this.setup[s] === this.brush ? '.' : this.brush; return this.draw(); }
+    if (this.state === 'edit') return this.#editSquare(s);
     if (this.state !== 'play' || this.result) return;
     const p = this.game.get(sqName(s)), white = this.game.turn() === 'w';
     if (this.pick === s) return this.#choose(null);
@@ -351,12 +381,12 @@ export class App {
   async turnBoard() {
     if (!this.base || this.busy || this.turning) return; this.turning = true; this.#choose(null);
     try {
-      let r = null; if (!this.manual && this.camera.live) { await this.reading; r = await this.vision.call('turn', { ...await this.#shoot(this.base, true), fen: this.game.fen(), ask: this.calibrated && !this.relearn }); }
+      let r = null; if (!this.manual && this.camera.live) { await this.reading; r = await this.vision.call('turn', { ...await this.#shoot(this.base, true), fen: this.game.fen(), ask: this.calibrated && !this.relearn && !this.scan }); }
       if (!r || (r.blind && !this.calibrated)) { // ohne Kamera, oder das Brett ist noch nicht eingemessen
         const c = [0, 1, 2, 3].map((i) => this.board.corner(i)); this.white = !this.white; this.board.place(c[2], c[0]); this.#fix(); this.#dock(); if (this.manual) { this.calibrated = true; this.relearn = false; }
       } else if (r.turned) { this.mirror = false; this.#adopt(r.pose); this.#take(r.show); this.judge.fresh(); }
       else { this.mirror = !this.mirror; this.white = !this.white; }
-      this.ghostFen = null; this.#say(`Gedreht. Jetzt ist ${this.white ? 'Weiß' : 'Schwarz'} auf deiner Seite.`, 'good'); if (this.lines) this.#showLines(this.lines); this.draw();
+      this.held = true; if (this.scan) { this.scan.fixed.clear(); this.scan.n = 0; this.vision.call('forget').catch(() => {}); } else if (this.state === 'edit') this.setup.reverse(); this.ghostFen = null; if (this.state === 'edit') this.draw(); else this.#say(`Gedreht. Jetzt ist ${this.white ? 'Weiß' : 'Schwarz'} auf deiner Seite.`, 'good'); if (this.lines) this.#showLines(this.lines); this.draw();
     } catch (e) { console.info('Drehen: ' + e.message); } finally { this.turning = false; }
   }
   async analyse() {
@@ -398,7 +428,14 @@ export class App {
   }
   // ---------- Live ----------
   /** Kurzes Protokoll für die Fehlersuche. Bleibt auf dem Headset, die Seite zeigt es nach dem Beenden. */
-  #note(text) { const l = this.last, b = l?.best?.[0]; (this.notes ||= []).push(`${(performance.now() / 1000).toFixed(0)}s ${text}${b ? ` [${[b.tag, ...b.moves].filter(Boolean).join(' ') || '='} m${b.margin.toFixed(1)} q${l.quality.toFixed(2)} f${b.misfit.map((x) => x.toFixed(1)).join('/')} ${Math.round(this.vision.ms || 0)}ms]` : ''}`); if (this.notes.length > 40) this.notes.shift(); }
+  #note(text) { const l = this.last, b = l?.best?.[0]; (this.notes ||= []).push(`${(performance.now() / 1000).toFixed(0)}s ${text}${b ? ` [${[b.tag, ...b.moves].filter(Boolean).join(' ') || '='} m${b.margin.toFixed(1)} q${l.quality.toFixed(2)} f${b.misfit.map((x) => x.toFixed(1)).join('/')}${b.net ? ' n' + (b.net.covered ? '#' : b.net.least.toFixed(1)) : ''} ${Math.round(this.vision.ms || 0)}ms]` : ''}`); if (this.notes.length > 40) this.notes.shift(); }
+  /** Gesammelte Kamerabilder als ein großes Bild, damit man sie mit einem Tipp sichern kann. Es verlässt das Headset nicht von selbst. */
+  async album() {
+    const all = await this.vision.call('album').catch(() => []); if (!all.length) return null; const list = all.length <= 12 ? all : [...all.filter((e) => e.must).slice(-6), ...all.filter((e) => !e.must)].slice(0, 12).sort((a, b) => a.t - b.t);
+    const pics = await Promise.all(list.map((e) => createImageBitmap(e.blob))), w = pics[0].width, h = pics[0].height, cols = Math.min(3, list.length), rows = Math.ceil(list.length / cols), c = document.createElement('canvas'), x = c.getContext('2d'); c.width = cols * w; c.height = rows * (h + 44); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.fillStyle = '#000';
+    list.forEach((e, i) => { const X = (i % cols) * w, Y = (i / cols | 0) * (h + 44); x.drawImage(pics[i], X, Y); x.font = '15px monospace'; x.fillText(`${e.t}s v${VERSION} ${e.text}`.slice(0, 76), X + 4, Y + h + 17, w - 8); x.fillText(`${e.fen.split(' ').slice(0, 2).join(' ')} ${e.px ? e.px.flat().join(',') : ''}`, X + 4, Y + h + 37, w - 8); });
+    return new Promise((r) => c.toBlob(r, 'image/jpeg', 0.92));
+  }
   get report() { return [`Brettblick ${VERSION}, ${navigator.userAgent.match(/Quest[^;)]*/)?.[0] || 'anderes Gerät'}, ${this.camera.video.videoWidth}x${this.camera.video.videoHeight}`, ...(this.notes || [])].join('\n'); }
   /** Kurzer Zustand für die Tafel. good = läuft, sonst steht da, was gerade fehlt. */
   #live(text, good = false) {
@@ -412,12 +449,12 @@ export class App {
     // Kamera fehlt oder ging verloren: von selbst wieder holen, sobald der Browser sie anbietet
     if (!this.camera.live) { if ((this.base || (this.state === 'search' && (this.camFail || this.reopen))) && now > (this.nextOpen || 0) && ['play', 'camhelp', 'search'].includes(this.state)) { this.nextOpen = now + 3000; this.#regainCamera(); } return; }
     if (this.seat !== null && this.seat !== undefined && this.state === 'play') { const p = this.board.worldToLocal(this.#head()), a = (Math.round(Math.atan2(p.x, p.z) / (Math.PI / 2)) + 4) & 3; if (a === this.seat) this.moveAt = 0; else if (now - (this.moveAt ||= now) > 3000) { this.moveAt = 0; this.#sit(); this.draw(); } }
-    if (!this.auto || !this.base || this.pick !== null || now < this.nextAuto || !(this.state === 'play' || (this.state === 'ask' && this.askAuto))) return;
+    const scan = this.state === 'edit' && this.scan; if (!(this.auto || scan) || !this.base || this.pick !== null || now < this.nextAuto || !(this.state === 'play' || scan || (this.state === 'ask' && this.askAuto))) return;
     const m = this.poses.at(-1)?.m; if (!m) return; const look = new THREE.Vector3(0, 0, -1).transformDirection(m), to = this.board.position.clone().sub(this.#head()).normalize();
     if (look.angleTo(to) > 0.75) return this.#live('Schau zum Brett');
     const late = now - (this.steadyAt || now) > 700; if (!this.#still(late ? 0.12 : 0.06, late ? 0.35 : 0.16)) { if (now - (this.steadyAt || now) > 2500) this.#live('Kopf kurz ruhig halten'); return; }
     this.steadyAt = now; this.nextAuto = now + AUTO_MS;
-    this.reading = (!this.calibrated || this.relearn ? this.#autoBegin(this.game.fen()) : this.#autoRead()).then(() => { this.noPic = 0; }, (e) => {
+    this.reading = (scan && this.calibrated && !this.relearn ? this.#autoScan() : !this.calibrated || this.relearn ? this.#autoBegin(this.game.fen()) : this.#autoRead()).then(() => { this.noPic = 0; }, (e) => {
       this.#live(/Kamera/.test(e.message) ? 'Warte auf das Kamerabild' : 'Einen Moment …'); console.info('Live: ' + e.message); this.#wake(e);
     }).finally(() => { this.reading = null; });
   }
@@ -434,16 +471,22 @@ export class App {
   }
   /** Fängt von selbst an, sobald die Figuren richtig stehen. */
   async #autoBegin(fen) {
-    const base = this.base, was = this.game.fen(), pic = await this.#shoot(base, true), still = this.sharp, r = await this.vision.call('begin', { ...pic, fen: this.fails % 4 !== 3 ? fen : START, still }), anew = this.fails % 4 === 3 && fen !== START;
-    if (this.busy || this.base !== base || this.game.fen() !== was || this.state !== 'play' || !this.auto) return;
+    const base = this.base, was = this.game.fen(), pic = await this.#shoot(base, true), still = this.sharp, anew = this.fails % 4 === 3 && fen !== START, r = await this.vision.call('begin', { ...pic, fen: anew ? START : fen, still, hold: this.held });
+    if (this.busy || this.base !== base || this.game.fen() !== was || !(this.state === 'play' || (this.state === 'edit' && this.scan))) return;
     if (r.pose) this.#adopt(r.pose); this.#take(r.show || (r.pose ? null : this.corr));
     if (r.swap && fen === START) { // Weiß steht auf der anderen Seite: Brett umdrehen statt zu fragen
       this.white = !this.white; const c = [0, 1, 2, 3].map((i) => this.board.corner(i)); this.board.place(c[2], c[0]); this.#dock(); this.#fix(); this.nextAuto = 0; return;
     }
     if (r.ok) {
+      if (this.state === 'edit') { this.scan = null; this.#set('play'); }
       this.fails = 0; this.board.hint([]); if (anew) this.#newGame(START); this.loc = r; this.gridRef = Math.max(4, r.score); this.calibrated = true; this.relearn = false; this.relearnAt = 0; this.judge.fresh(); this.judge.usual = 1; this.lost = 0; if (this.seat !== null && this.seat !== undefined) this.#sit();
       if (r.played) { this.#apply([r.played].flat()); return this.#live('Live: ich sehe dein Brett', true); }
       this.msg = { text: r.sd > 1.1 ? 'Brett erkannt. Beweg den Kopf noch kurz im Kreis, dann sitzen die Linien genau.' : 'Brett erkannt. Spiel einfach los.', tone: 'good' }; this.#live('Live: ich sehe dein Brett', true); return this.#evaluate();
+    }
+    // Es steht etwas anderes da als erwartet: zeigen, was auf dem Brett steht. Dann fehlt nur noch, wer dran ist.
+    if (r.seen) {
+      if (this.state === 'edit') { this.fails++; return this.#showScan(r.seen); }
+      const men = [...r.seen.pos].filter((c) => c !== '.').length; this.unread = r.seen.n >= 3 && men >= 3 && !r.seen.start ? (this.unread || 0) + 1 : 0; if (this.unread && (r.seen.kings || this.unread > 3) && performance.now() - (this.quiet || -1e9) > 20000) { this.#note('Abgelesen: ' + r.seen.pos); return this.#openScan(r.seen); }
     }
     if (this.fails % 5 === 4) this.#note('Start: ' + r.guess);
     // Neu lernen klappt nicht? Dann das Brett ganz neu suchen
@@ -452,6 +495,8 @@ export class App {
     const few = r.bad.length && r.bad.length <= 5 && r.mid > 5; this.board.hint(few ? r.bad : []);
     this.#live(r.score < 9 ? 'Ich finde das Brett noch nicht' : r.hidden > 2 ? 'Schau etwas tiefer aufs Brett' : few ? 'Prüf ' + r.bad.map(sqName).join(', ') : this.startFen === START && !this.game.history().length ? 'Warte auf die Grundstellung' : 'Warte auf die Stellung');
   }
+  /** Mitten in der Partie neu ablesen: Das Brett ist eingemessen, es fehlt nur die Stellung. */
+  async #autoScan() { const pic = await this.#shoot(this.base, true), seen = await this.vision.call('scan', pic); if (this.state === 'edit' && this.scan) this.#showScan(seen); }
   async #autoRead() {
     const plan = this.judge.plan(performance.now()), { fen } = plan, valid = () => this.auto && !this.busy && this.game.fen() === fen && this.pick === null && (this.state === 'play' || (this.state === 'ask' && this.askAuto));
     const pic = await this.#shoot(this.base, true), { loc, acc, read: r } = await this.vision.call('look', { ...pic, keep: this.sharp, least: this.gridRef * MIN_GRID, ...plan }); if (acc) this.#seat(acc, this.sharp); if (!valid()) return;
@@ -459,16 +504,18 @@ export class App {
       if (++this.lost >= 3) this.#live('Ich sehe das Brett nicht ganz'); this.lostAt ||= performance.now(); if (performance.now() - this.lostAt > 5000) { this.lostAt = 0; this.#seek(); } return;
     }
     this.lost = this.lostAt = 0; this.loc = loc; this.last = r; const now = performance.now(), a = this.judge.hear(r, now, this.vision.ms);
+    // Lange unklar, und das Netz sieht mehrere Felder anders als die Partie: neu ablesen statt raten
+    if (r.belief && !a.take && r.belief.n > 58 && r.belief.bad.length >= 2 && !r.covered && r.moving.length <= 2) { this.oddAt ||= now; if (now - this.oddAt > 9000 && now - (this.quiet || -1e9) > 45000 && this.state === 'play') { this.oddAt = 0; this.#note('Neu ablesen: ' + r.belief.bad.map(sqName).join(' ')); return this.#reread(); } } else this.oddAt = 0;
     if (a.search || this.nextSeek) { this.nextSeek = false; this.#note(a.text); return this.#seek(); }
     if (a.relearn) { this.relearn = true; this.relearnAt = now; this.fails = this.nextAuto = 0; return this.#live(a.text); }
     if (a.soon) this.nextAuto = now + 30; if (a.take) return this.#took(a);
     if (a.idle && this.state === 'ask') this.#set('play'); this.#live(a.text, a.good); if (a.learn) await this.vision.call('learn', { fen, weight: a.learn });
     // Unsicher: lieber fragen als etwas Falsches eintragen
-    if (a.ask && this.state === 'play') { const top = r.best[0]; this.cands = top.tag === 'frei' ? [top] : r.best.filter((c) => !c.tag && !this.judge.rejected.has(place(c.fen))); if (this.cands.length) { this.#set('ask'); this.askAuto = true; } }
+    if (a.ask && this.state === 'play') { const top = r.best[0]; this.cands = top.tag === 'frei' || top.tag === 'flip' ? [top] : r.best.filter((c) => !c.tag && !this.judge.rejected.has(place(c.fen))); if (this.cands.length) { this.#set('ask'); this.askAuto = true; } }
   }
   /** Der Schiedsrichter hat etwas übernommen: anzeigen und neu rechnen. */
   async #took({ take }) {
-    this.#note('>> ' + take.text);
+    this.#note('>> ' + take.text); this.vision.call('mark', { fen: this.game.fen(), text: take.text }).catch(() => {});
     // Seiten getauscht oder Brett umgedreht: Es gilt ab jetzt andersherum
     if (take.tag === 'wende' || take.tag === 'dreh') { const r = await this.vision.call('turn', { fen: this.game.fen() }); this.mirror = false; if (r.pose) this.#adopt(r.pose); this.#take(r.show); }
     this.#set('play', { text: take.text, tone: take.odd ? 'warn' : 'good' }); this.#live('Live: ich sehe dein Brett', true); this.#evaluate();
@@ -531,12 +578,16 @@ export class App {
     if (st === 'edit') { this.#drawEdit(s, P, W, flip); return s.end(); }
     if (st === 'menu') {
       s.text('Mehr', P, 120, 64, { w: 800 }); s.text('Version ' + VERSION, s.w - P, 118, 34, { color: C.soft, align: 'right', max: 260 }); let y = 180;
-      for (const [id, l] of [['new', 'Neue Partie'], ['seek', 'Brett neu suchen'], ['tune', 'Linien von Hand zurechtziehen'], ['lines', this.linesOn === false ? 'Linien einblenden' : 'Linien ausblenden'], ['edit', 'Stellung selbst eingeben'], ['replace', 'Brett selbst markieren'], ['recal', 'Kameragitter prüfen']]) { s.button(id, l, P, y, W, 108, { size: 42 }); y += 126; }
+      for (const [id, l] of [['new', 'Neue Partie'], ['reread', 'Brett neu ablesen'], ['seek', 'Brett neu suchen'], ['tune', 'Linien von Hand zurechtziehen'], ['lines', this.linesOn === false ? 'Linien einblenden' : 'Linien ausblenden'], ['edit', 'Stellung selbst eingeben'], ['replace', 'Brett selbst markieren'], ['recal', 'Kameragitter prüfen']]) { s.button(id, l, P, y, W, 100, { size: 42 }); y += 113; }
       s.button('back', 'Zurück zur Partie', P, s.h - 190, W, 130, { primary: true, size: 48 }); return s.end();
     }
     if (st === 'ask' || st === 'promo') {
-      s.text(st === 'ask' ? (this.cands[0]?.tag === 'frei' ? 'Stimmt das so?' : 'Welcher Zug war es?') : 'Worin umwandeln?', P, 124, 64, { w: 800 }); let y = 180;
-      if (st === 'ask') { const odd = this.cands[0]?.tag === 'frei'; s.wrap(odd ? this.judge.tell(this.cands[0]) : 'Zwei Züge sehen im Bild fast gleich aus.', P, 184, 40, W, 50, { color: C.soft }); y = odd ? 340 : 240; this.cands.slice(0, 4).forEach((k, i) => { s.button('cand', k.tag === 'frei' ? 'Ja, so steht es' : k.moves.map(de).join(', ') || 'Kein Zug', P, y, W, 130, { size: 52, primary: i === 0 }); s.buttons.at(-1).data = i; y += 156; }); s.button('none', this.cands[0]?.tag === 'frei' ? 'Nein, nichts ändern' : 'Keiner davon', P, s.h - 190, W, 130, { size: 44 }); }
+      const odd = this.cands?.[0]?.tag === 'frei', twice = this.cands?.[0]?.tag === 'flip', who = this.game.turn() === 'w' ? 'Schwarz' : 'Weiß';
+      s.text(st === 'ask' ? (odd || twice ? 'Stimmt das so?' : 'Welcher Zug war es?') : 'Worin umwandeln?', P, 124, 64, { w: 800 }); let y = 180;
+      if (st === 'ask') {
+        s.wrap(odd ? this.judge.tell(this.cands[0]) : twice ? `${who} hat ${this.cands[0].moves.map(de).join(', ')} gezogen, obwohl ${who === 'Weiß' ? 'Schwarz' : 'Weiß'} dran war.` : 'Zwei Züge sehen im Bild fast gleich aus.', P, 184, 40, W, 50, { color: C.soft }); y = odd || twice ? 340 : 240;
+        this.cands.slice(0, 4).forEach((k, i) => { s.button('cand', odd ? 'Ja, so steht es' : twice ? 'Ja, das stimmt' : k.moves.map(de).join(', ') || 'Kein Zug', P, y, W, 130, { size: 52, primary: i === 0 }); s.buttons.at(-1).data = i; y += 156; }); s.button('none', odd || twice ? 'Nein, nichts ändern' : 'Keiner davon', P, s.h - 190, W, 130, { size: 44 });
+      }
       else for (const [t, l] of [['q', 'Dame'], ['n', 'Springer'], ['r', 'Turm'], ['b', 'Läufer']]) { s.button('promo', l, P, y, W, 130, { size: 48 }); s.buttons.at(-1).data = t; y += 156; }
       return s.end();
     }
@@ -557,7 +608,10 @@ export class App {
     const lx = P + bs + 36, lw = s.w - P - lx; s.text('Züge', lx, by + 38, 38, { w: 750, color: C.soft });
     const rows = []; let n = 1; h.forEach((m) => { if (m.color === 'w') rows.push([n++, de(m.san), '']); else if (rows.length) rows.at(-1)[2] = de(m.san); else rows.push([n++, '…', de(m.san)]); });
     if (!rows.length) s.text('Noch keine', lx, by + 100, 36, { w: 500, color: C.soft });
-    rows.slice(-9).forEach((r, i, a) => { const y = by + 100 + i * 54, on = i === a.length - 1; s.text(r[0] + '.', lx, y, 30, { color: C.soft }); s.text(r[1], lx + 58, y, 36, { w: 750, max: lw / 2 - 40, color: on && !r[2] ? C.accent : C.ink }); s.text(r[2], lx + 58 + (lw - 58) / 2 + 6, y, 36, { w: 750, max: lw / 2 - 34, color: on && r[2] ? C.accent : C.ink }); });
+    rows.slice(-6).forEach((r, i, a) => { const y = by + 100 + i * 54, on = i === a.length - 1; s.text(r[0] + '.', lx, y, 30, { color: C.soft }); s.text(r[1], lx + 58, y, 36, { w: 750, max: lw / 2 - 40, color: on && !r[2] ? C.accent : C.ink }); s.text(r[2], lx + 58 + (lw - 58) / 2 + 6, y, 36, { w: 750, max: lw / 2 - 34, color: on && r[2] ? C.accent : C.ink }); });
+    // Wer ist dran? Antippen ändert es, von selbst ändert es sich nur durch einen Zug
+    const wy = by + bs - 96, ww = (lw - 12) / 2; s.text('Am Zug', lx, wy - 20, 34, { w: 700, color: C.soft });
+    for (const [i, k] of [[0, 'w'], [1, 'b']]) { const x = lx + i * (ww + 12), on = this.game.turn() === k; rr(c, x, wy, ww, 96, 26); c.fillStyle = on ? C.accent : '#8d877c'; c.fill(); drawPiece(c, k === 'w' ? 'K' : 'k', x + ww / 2 - 38, wy + 10, 76); if (!this.busy) s.zone('who', x, wy, ww, 96, k); }
     // Alternativen
     const ay = by + bs + 22, alt = this.lines?.slice(1) || [], bw = (W - 20) / 2;
     alt.forEach((l, i) => { rr(c, P + i * (bw + 20), ay, bw, 88, 28); c.fillStyle = C.panel2; c.fill(); s.text(`${i + 2}.`, P + i * (bw + 20) + 26, ay + 58, 34, { color: C.soft }); s.text(l.san, P + i * (bw + 20) + 72, ay + 60, 44, { w: 800, max: 170 }); s.text(evalText(l.cp, l.mate), P + i * (bw + 20) + bw - 26, ay + 59, 38, { w: 700, color: C.soft, align: 'right', max: 170 }); });
@@ -603,11 +657,18 @@ export class App {
     s.button('gridok', 'Passt', P, s.h - 260, W, 122, { primary: true, size: 56 }); s.button('gridno', 'Neues Bild', P, s.h - 118, W, 82, { size: 38 });
   }
   #drawEdit(s, P, W, flip) {
-    s.text('Stellung eingeben', P, 108, 60, { w: 800 }); if (this.msg) s.wrap(this.msg.text, P, 158, 30, W, 36, { color: C.warn, w: 650 }); else s.text('Figur wählen, dann Feld antippen. Nochmal tippen löscht.', P, 160, 34, { w: 500, color: C.soft, max: W });
-    drawMiniBoard(s, this.setup, P + (W - 640) / 2, 212 + 20, 640, { flip, zones: true });
-    const q = (W - 5 * 14) / 6; [...'PNBRQKpnbrqk'].forEach((t, i) => { const x = P + (i % 6) * (q + 14), y = 892 + (i / 6 | 0) * 94, on = this.brush === t; rr(s.ctx, x, y, q, 84, 22); s.ctx.fillStyle = on ? C.accent : C.light; s.ctx.fill(); drawPiece(s.ctx, t, x + q / 2 - 37, y + 5, 74); s.zone('brush', x, y, q, 84, t); });
-    const y = s.h - 200; s.button('turnw', 'Fertig, Weiß am Zug', P, y, W / 2 - 8, 82, { primary: true, size: 34 }); s.button('turnb', 'Fertig, Schwarz am Zug', P + W / 2 + 8, y, W / 2 - 8, 82, { primary: true, size: 34 });
-    s.button('clear', 'Leeren', P, y + 94, W / 2 - 8, 66, { size: 32 }); s.button('back', 'Abbrechen', P + W / 2 + 8, y + 94, W / 2 - 8, 66, { size: 32 });
+    const k = this.scan, c = s.ctx, busy = k && k.n < 2, doubt = k?.doubt || [], men = this.setup.filter((x) => x !== '.').length;
+    s.text(!k ? 'Stellung eingeben' : busy ? 'Ich lese dein Brett …' : 'So sehe ich dein Brett', P, 100, 58, { w: 800 });
+    if (this.msg) s.wrap(this.msg.text, P, 150, 30, W, 36, { color: C.warn, w: 650 });
+    else if (this.spot !== null) s.text(`${sqName(this.spot)}: Welche Figur steht hier?`, P, 154, 36, { w: 650, color: C.accent, max: W });
+    else if (!k) s.text('Feld antippen, dann die Figur. Oder erst die Figur, dann Felder.', P, 154, 34, { w: 500, color: C.soft, max: W });
+    else s.text(busy ? 'Halt den Kopf kurz ruhig und nimm die Hände vom Brett.' : doubt.length ? 'Gelbe Felder sind unsicher. Antippen und Figur wählen.' : 'Passt alles? Dann sag nur noch, wer dran ist.', P, 154, 36, { w: 600, color: doubt.length || busy ? C.warn : C.good, max: W });
+    const x0 = P + (W - 620) / 2, y0 = 186, q = 620 / 8; drawMiniBoard(s, this.setup, x0, y0, 620, { flip, zones: true, pick: this.spot });
+    for (const d of doubt) { const f = d & 7, r = d >> 3; rr(c, x0 + (flip ? 7 - f : f) * q + 4, y0 + (flip ? r : 7 - r) * q + 4, q - 8, q - 8, 12); c.lineWidth = 7; c.strokeStyle = C.warn; c.stroke(); }
+    const n = (W - 6 * 12) / 7; [...'PNBRQK.pnbrqk'].forEach((t, i) => { if (t === '.') return; const j = i > 6 ? i - 7 : i, x = P + j * (n + 12), y = 830 + (i > 6 ? 1 : 0) * 98, on = this.brush === t; rr(c, x, y, n, 88, 22); c.fillStyle = on ? C.accent : C.light; c.fill(); drawPiece(c, t, x + n / 2 - 38, y + 6, 76); s.zone('brush', x, y, n, 88, t); });
+    s.button('wipe', 'Leer', P + 6 * (n + 12), 830, n, 186, { size: 34, primary: this.brush === '.' });
+    const can = k ? k.turns ?? 'wb' : 'wb', y = s.h - 236; s.button('turnw', 'Weiß ist dran', P, y, W / 2 - 8, 116, { primary: can.includes('w'), size: 44, disabled: busy || men < 2 }); s.button('turnb', 'Schwarz ist dran', P + W / 2 + 8, y, W / 2 - 8, 116, { primary: can.includes('b'), size: 44, disabled: busy || men < 2 });
+    const w = (W - 32) / 3; s.button('around', 'Brett drehen', P, y + 134, w, 72, { size: 32 }); s.button('clear', 'Leeren', P + w + 16, y + 134, w, 72, { size: 32 }); s.button('back', 'Abbrechen', P + 2 * (w + 16), y + 134, w, 72, { size: 32 });
   }
 
   // ---------- Bild für Bild ----------

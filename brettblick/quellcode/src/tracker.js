@@ -2,6 +2,7 @@
 import { Chess, validateFen } from '../vendor/chess.js';
 import { Scorer } from './vision.js';
 
+export const START = new Chess().fen();
 /** Stellung als 64 Zeichen, a1..h8. */
 export function posOf(fen) {
   const out = new Array(64).fill('.');
@@ -9,28 +10,30 @@ export function posOf(fen) {
   return out.join('');
 }
 
+const turnedPos = (p) => [...p].reverse().join('');
 /**
- * Sucht die beste Zugfolge mit 0..maxPlies Halbzügen ab `fen`.
- * roots: weitere Ausgangsstellungen [{ fen, cost, plies, tag }], zum Beispiel die Stellung vor dem letzten Zug. So fällt auf, wenn der letzte
- * Zug falsch gelesen, zurückgenommen oder zweimal von derselben Farbe gespielt wurde.
- * Liefert die Kandidaten sortiert, jeweils { moves:[san...], fen, from, tag, score, margin }.
+ * Sucht die beste Erklärung für das Bild: eine Zugfolge mit 0..maxPlies Halbzügen ab `fen`.
+ * roots: weitere Ausgangsstellungen [{ fen, cost, plies, tag, turn }], zum Beispiel die Stellung vor dem letzten Zug. So fällt auf, wenn der
+ * letzte Zug falsch gelesen, zurückgenommen oder zweimal von derselben Farbe gespielt wurde. turn: Die Figuren stehen andersherum auf dem Brett.
+ * free: Erklärt kein erlaubter Zug das Bild, dürfen bis zu so viele Figuren beliebig versetzt oder weggenommen sein (tag 'frei').
+ * extra: Kandidaten vom letzten gründlichen Suchen. Sie noch einmal zu prüfen geht schnell.
+ * Liefert die Kandidaten sortiert, jeweils { moves:[san...], fen, from, tag, pos, score, margin }. pos ist, was auf dem Brett steht.
  */
-export function explain(view, model, fen, { maxPlies = 4, beam = 16, plyCost = 12, roots = [] } = {}) {
+export function explain(view, model, fen, { maxPlies = 4, beam = 16, plyCost = 12, roots = [], free = 0, extra = [] } = {}) {
   const start = posOf(fen), sc = new Scorer(view, model, start), base = sc.from(start);
   // Mittlere Feldgröße in Bildpunkten: macht die Punktzahl unabhängig von der Auflösung
-  const unit = view.floor.reduce((n, v) => n + (v < 4), 0) / 64;
-  const seen = new Map([[start, { moves: [], fen, from: fen, tag: '', score: 0 }]]);
-  const grow = (from, tag, cost, plies, width) => {
-    const p0 = posOf(from), s0 = tag ? (sc.near(p0) - base) / unit * 10 - cost : 0, first = { moves: [], fen: from, from, tag, score: s0 }; if (tag && tag !== 'flip' && (!seen.has(p0) || seen.get(p0).score < s0)) seen.set(p0, first);
-    let front = [first], bestPrev = 0;
+  const unit = view.floor.reduce((n, v) => n + (v < 4), 0) / 64, pts = (p) => (sc.near(p) - base) / unit * 10;
+  const seen = new Map([[start, { moves: [], fen, from: fen, tag: '', pos: start, score: 0 }]]), add = (c) => { const o = seen.get(c.pos); if (o && c.score <= o.score + 1e-6) return false; seen.set(c.pos, c); return true; };
+  const grow = ({ fen: from, tag, cost, plies, width = 8, turn = false }) => {
+    const at = turn ? (f) => turnedPos(posOf(f)) : posOf, p0 = at(from), first = { moves: [], fen: from, from, tag, pos: p0, turn, score: tag ? pts(p0) - cost : 0 }; if (tag && tag !== 'flip') add(first);
+    let front = [first], bestPrev = tag ? first.score : 0;
     for (let ply = 1; ply <= plies; ply++) {
       const next = [];
       for (const node of front) {
         const g = new Chess(node.fen);
         for (const m of g.moves({ verbose: true })) {
           if (m.promotion && m.promotion !== 'q') continue; // Umwandlung: erst mal Dame, lässt sich korrigieren
-          const f = m.after, p = posOf(f), s = (sc.near(p) - base) / unit * 10 - cost - plyCost * 0.1 * ply, old = seen.get(p), cand = { moves: [...node.moves, m.san], fen: f, from, tag, score: s };
-          if (!old || s > old.score + 1e-6) { seen.set(p, cand); next.push(cand); }
+          const p = at(m.after), c = { moves: [...node.moves, m.san], fen: m.after, from, tag, pos: p, turn, score: pts(p) - cost - plyCost * 0.1 * ply }; if (add(c)) next.push(c);
         }
       }
       next.sort((a, b) => b.score - a.score); front = next.slice(0, width); if (!front.length) break;
@@ -39,34 +42,62 @@ export function explain(view, model, fen, { maxPlies = 4, beam = 16, plyCost = 1
       // Schon nach einem Halbzug aufhören darf man nur, wenn die alte Stellung überall noch sauber passt
       if (!tag && ply === 1 && front[0].score < -0.6 && sc.misfit(start)[0][0] < 1.25) break;
       // Ein einzelner Zug erklärt das ganze Bild sauber: Weitere Züge durchzuprobieren kostet nur Zeit
-      if (!tag && ply === 1 && front[0].score > 4 && sc.misfit(posOf(front[0].fen))[0][0] < 1.15) break;
+      if (!tag && ply === 1 && front[0].score > 4 && sc.misfit(front[0].pos)[0][0] < 1.15) break;
       bestPrev = Math.max(bestPrev, front[0].score);
     }
   };
-  grow(fen, '', 0, maxPlies, beam); for (const r of roots) grow(r.fen, r.tag, r.cost, r.plies, r.width || 8);
+  grow({ fen, tag: '', cost: 0, plies: maxPlies, width: beam }); for (const r of roots) grow(r);
   // Rochade: Menschen setzen erst den König, dann den Turm. Den Zwischenschritt kennen, damit er nicht als Hand oder falscher Zug gilt.
   // Und erlauben, wenn König und Turm daheim stehen, auch falls das Recht dazu durch eine Fehllesung verloren ging.
   for (const c of castles(fen)) {
-    const half = [...start]; half[c.to] = half[c.king]; half[c.king] = '.'; const p = half.join(''), s = (sc.near(p) - base) / unit * 10 - 1.5; if (!seen.has(p) || seen.get(p).score < s) seen.set(p, { moves: [], fen, from: fen, tag: 'halb', pos: p, score: s });
-    if (c.fix) { const g = new Chess(c.fix), m = g.move(c.san), q = posOf(m.after), v = (sc.near(q) - base) / unit * 10 - 3; if (!seen.has(q) || seen.get(q).score < v) seen.set(q, { moves: [c.san], fen: m.after, from: c.fix, tag: 'recht', score: v }); }
+    const half = [...start]; half[c.to] = half[c.king]; half[c.king] = '.'; const p = half.join(''); add({ moves: [], fen, from: fen, tag: 'halb', pos: p, score: pts(p) - 1.5 });
+    if (c.fix) { const m = new Chess(c.fix).move(c.san), q = posOf(m.after); add({ moves: [c.san], fen: m.after, from: c.fix, tag: 'recht', pos: q, score: pts(q) - 3 }); }
   }
-  const all = [...seen.values()].sort((a, b) => b.score - a.score);
-  all.forEach((c, i) => { c.margin = i === 0 ? c.score - (all[1]?.score ?? -99) : 0; });
-  const won = all[0].pos || posOf(all[0].fen); all[0].quality = sc.quality(won);
+  for (const { moves, fen: f, from, tag, pos, turn, changes, cost } of extra) add({ moves, fen: f, from, tag, pos, turn, changes, cost, score: pts(pos) - cost });
+  let all = [...seen.values()].sort((a, b) => b.score - a.score);
+  if (free && sc.misfit(all[0].pos)[0][0] > 1.3) { const f = rearrange(pts, start, fen, free); if (f && !seen.has(f.pos)) all = [...all, f].sort((a, b) => b.score - a.score); }
+  const top = all[0], won = top.pos; top.margin = top.score - (all[1]?.score ?? -99); for (const c of all.slice(1)) c.margin = 0;
+  top.quality = sc.quality(won);
   // Steht die gezogene Figur wirklich auf dem Zielfeld, oder ist sie nur vom alten Feld verschwunden (in der Hand)?
-  all[0].arrival = 99;
-  if (all[0].moves.length) {
-    const p = posOf(all[0].fen), full = sc.near(p), g = new Chess(all[0].from);
-    for (const s of all[0].moves) { const m = g.move(s), i = 'abcdefgh'.indexOf(m.to[0]) + (m.to[1] - 1) * 8; if (p[i] !== '.') all[0].arrival = Math.min(all[0].arrival, (full - sc.near(p.slice(0, i) + '.' + p.slice(i + 1))) / unit * 10); }
-  }
+  const full = sc.near(won), without = (p, i) => sc.near(p.slice(0, i) + '.' + p.slice(i + 1)), goals = [];
+  if (top.changes) for (const c of top.changes) c.to >= 0 && goals.push(c.to);
+  else if (top.moves.length) { const g = new Chess(top.from); for (const s of top.moves) { const m = g.move(s), i = 'abcdefgh'.indexOf(m.to[0]) + (m.to[1] - 1) * 8; goals.push(top.turn ? 63 - i : i); } }
+  top.arrival = Math.min(99, ...goals.filter((i) => won[i] !== '.').map((i) => (full - without(won, i)) / unit * 10));
   // Größter Rivale: eine Figur ist nur angehoben (vom aktuellen Stand oder nach dem ersten Zug der Folge)
-  const bestRaw = sc.near(won); let lifted = -1e9;
-  const bases = [start]; if (all[0].moves.length > 1) { const g = new Chess(all[0].from); g.move(all[0].moves[0]); bases.push(posOf(g.fen())); }
-  for (const p of bases) for (let i = 0; i < 64; i++) if (p[i] !== '.') lifted = Math.max(lifted, sc.near(p.slice(0, i) + '.' + p.slice(i + 1)));
-  all[0].overLifted = (bestRaw - lifted) / unit * 10;
-  const odd = sc.misfit(won); all[0].misfit = odd.slice(0, 4).map((x) => x[0]); all[0].where = [...new Set(odd.slice(0, 4).map((x) => x[1] % 64))].slice(0, 2);
+  let lifted = -1e9; const bases = [start]; if (top.moves.length > 1 && !top.turn) { const g = new Chess(top.from); g.move(top.moves[0]); bases.push(posOf(g.fen())); }
+  for (const p of bases) for (let i = 0; i < 64; i++) if (p[i] !== '.') lifted = Math.max(lifted, without(p, i));
+  top.overLifted = (full - lifted) / unit * 10;
+  for (const c of all.slice(0, 4)) c.cost ??= pts(c.pos) - c.score;
+  const odd = sc.misfit(won); top.misfit = odd.slice(0, 4).map((x) => x[0]); top.common = odd[odd.length >> 1]?.[0] ?? 0; top.poor = odd.filter((x) => x[0] > 0.8).length; top.where = [...new Set(odd.slice(0, 4).map((x) => x[1] % 64))].slice(0, 2);
   return all;
 }
+
+/** Kein erlaubter Zug passt: Welche wenigen Umstellungen erklären das Bild? Schritt für Schritt die Figur versetzen oder wegnehmen, die am meisten bringt. */
+function rearrange(pts, start, fen, most) {
+  let p = start, now = 0; const changes = [], put = (q, i, c) => q.slice(0, i) + c + q.slice(i + 1);
+  while (changes.length < most) {
+    let best = null;
+    for (let a = 0; a < 64; a++) {
+      const c = p[a]; if (c === '.' || changes.some((x) => x.to === a)) continue; const gone = put(p, a, '.'), v = pts(gone); if (v < now - 4) continue; // steht sicher noch da
+      if (c.toLowerCase() !== 'k' && v - 3.5 > (best?.v ?? now + 2)) best = { v: v - 3.5, q: gone, from: a, to: -1, piece: c, took: '.' };
+      for (let b = 0; b < 64; b++) {
+        const d = p[b]; if (b === a || d.toLowerCase() === 'k' || (d !== '.' && (d < 'a') === (c < 'a'))) continue; const e = c.toLowerCase() === 'p' && (b < 8 || b > 55) ? (c === 'p' ? 'q' : 'Q') : c;
+        const q = put(gone, b, e), w = pts(q) - 2; if (w > (best?.v ?? now + 2)) best = { v: w, q, from: a, to: b, piece: c, took: d };
+      }
+    }
+    if (!best) break; p = best.q; now = best.v; changes.push({ from: best.from, to: best.to, piece: best.piece, took: best.took });
+  }
+  if (!changes.length) return null; const f = fenFor(p, fen, changes); return f && { moves: [], fen: f, from: f, tag: 'frei', pos: p, changes, score: now - 2 };
+}
+/** Stellung nach freien Umstellungen. Wer zuletzt gezogen hat, ist nicht mehr dran. */
+function fenFor(pos, fen, changes) {
+  const old = fen.split(' '), white = changes.filter((c) => c.to >= 0 && c.piece < 'a').length, black = changes.filter((c) => c.to >= 0 && c.piece >= 'a').length; let turn = white > black ? 'b' : black > white ? 'w' : old[1], f = '';
+  for (let r = 7; r >= 0; r--) { let e = 0; for (let k = 0; k < 8; k++) { const c = pos[r * 8 + k]; if (c === '.') e++; else { if (e) f += e; e = 0; f += c; } } if (e) f += e; if (r) f += '/'; }
+  const cr = [...'KQkq'].filter((c) => old[2].includes(c) && (c < 'a' ? pos[4] === 'K' && pos[c === 'K' ? 7 : 0] === 'R' : pos[60] === 'k' && pos[c === 'k' ? 63 : 56] === 'r')).join('') || '-', make = (t) => `${f} ${t} ${cr} - 0 1`;
+  if (!validateFen(make(turn)).ok) return null; if (hangs(make(turn)) && !hangs(make(turn === 'w' ? 'b' : 'w'))) turn = turn === 'w' ? 'b' : 'w'; return make(turn);
+}
+/** Könnte die Seite am Zug den König schlagen? So eine Stellung gibt es im Schach nicht, Stockfish stürzt daran ab. */
+export function hangs(fen) { const g = new Chess(fen), t = g.turn(), k = g.findPiece({ type: 'k', color: t === 'w' ? 'b' : 'w' })[0]; return !k || g.isAttacked(k, t); }
 
 /** Rochaden, die von der Aufstellung her gehen. fix: Stellung mit wiederhergestelltem Recht, falls es fehlt. */
 function castles(fen) {

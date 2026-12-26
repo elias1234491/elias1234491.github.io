@@ -30,7 +30,7 @@ for (const [name, mode, from, shake] of [['Zielen auf die Figur, sitzend', 'aim'
   for (const s of LINE) {
     const f0 = g.fen(), m = g.move(s);
     const r = await page.evaluate(async ({ f0, m, f1, mode, from, shake }) => {
-      const C = app.game.constructor; app.game = new C(f0); app.pick = null; app.state = 'play'; app.draw(); SIM.setFen(f0); T.from = new SIM.THREE.Vector3(...from); T.shake = shake; await T.W(30);
+      const C = app.game.constructor; app.judge.start(f0); app.pick = null; app.state = 'play'; app.draw(); SIM.setFen(f0); T.from = new SIM.THREE.Vector3(...from); T.shake = shake; await T.W(30);
       const pos = (n) => T.at(n, (T.H[new C(f0).get(n)?.type] || 0) * .75), ix = (n) => 'abcdefgh'.indexOf(n[0]) + (n[1] - 1) * 8;
       if (mode === 'look') { // wie ein Mensch: erst drücken, wenn die gelbe Markierung stimmt, sonst neu zielen
         for (const n of [m.from, m.to]) { for (let k = 0; k < 4; k++) { await T.aim(pos(n)); if (app.hands.some((h) => h.aim?.square === ix(n))) break; } await T.press(); } }
@@ -44,4 +44,8 @@ for (const [name, mode, from, shake] of [['Zielen auf die Figur, sitzend', 'aim'
   }
   console.log(`${name.padEnd(32)} ${ok}/${LINE.length}`, miss.slice(0, 5).join(', '));
 }
+if (!arg.only || arg.only.includes('turn')) console.log('Drehen ohne Kamera'.padEnd(32), await page.evaluate(async () => {
+  app.judge.start(new app.game.constructor().fen()); app.state = 'play'; app.draw(); const c = app.board.corner(0), c2 = app.board.corner(2), w = app.white, near = (a, b) => a.distanceTo(b) < .004; await app.turnBoard(); await T.W(200);
+  const ok = near(app.board.corner(0), c2) && near(app.board.corner(2), c) && app.white !== w && app.manual && app.state === 'play'; const ix = (n) => 'abcdefgh'.indexOf(n[0]) + (n[1] - 1) * 8; await T.aim(T.btn('sq', ix('e2'))); await T.press(); await T.aim(T.btn('sq', ix('e4'))); await T.press(); await T.W(100); return (ok ? 'ok ' : 'FEHLER ') + (app.game.history()[0] || 'kein Zug');
+}));
 if (logs.length) console.log('Fehler', [...new Set(logs)]); process.exit(0);

@@ -126,6 +126,11 @@ export function layBoard(px, view, cam, w, h, cell = 0, floor = false) {
   const s = r * up, x = (c[0][0] + c[1][0] + c[2][0] + c[3][0]) / 4, z = (c[0][1] + c[1][1] + c[2][1] + c[3][1]) / 4, a = Math.atan2(-(c[1][1] - c[0][1] + c[2][1] - c[3][1]), c[1][0] - c[0][0] + c[2][0] - c[3][0]), co = Math.cos(a), si = Math.sin(a);
   return { m: [co, 0, -si, 0, 0, 1, 0, 0, si, 0, co, 0, at[0] + x * up, at[1] - up, at[2] + z * up, 1], cell: s, sure };
 }
+/**
+ * Wie unwahrscheinlich ist diese Kamera? Die Linse sitzt fest im Headset, ein paar Zentimeter vor der Kopfmitte. Kommt beim Einmessen etwas ganz
+ * anderes heraus, stimmt auch die Entfernung zum Brett nicht. Über 3 ist die Lage nicht zu gebrauchen.
+ */
+export function oddness(c) { return Math.max(...['f', 'yaw', 'pitch', 'roll', 'ty', 'tz'].map((k) => Math.abs(c[k] - DEFAULT_CAM[k]) / CAM_SIGMA[k]), Math.abs(Math.abs(c.tx) - Math.abs(DEFAULT_CAM.tx)) / CAM_SIGMA.tx); }
 export const refOf = (s) => [[-4 * s, 0, 4 * s], [4 * s, 0, 4 * s], [4 * s, 0, -4 * s], [-4 * s, 0, -4 * s]];
 /** Größte Abweichung einer Beobachtung vom Modell, in Feldern. */
 export function misfit(cam, o) {

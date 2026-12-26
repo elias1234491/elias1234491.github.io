@@ -1,13 +1,16 @@
 // Läuft neben der Darstellung her, damit im Headset nichts ruckelt.
-import { View, ColorModel, apply, cornersToH, homography, BOARD_CORNERS, setSign, getSign } from './vision.js';
+import { View, ColorModel, apply, cornersToH, hToCorners, homography, BOARD_CORNERS, setSign, getSign } from './vision.js';
 import { explain, posOf, checkSetup, Chess } from './tracker.js';
+import { readBoard } from './reader.js';
 import { findBoard, trackBoard } from './find-board.js';
-import { locateBoard, fitCamera, fitBoth, headCorners, misfit, layBoard, refOf, projectHead, shiftOne, viewAt, cellSize as cellPx, DEFAULT_CAM, NO_SHIFT, FREE } from './camera-model.js';
+import { oddness, locateBoard, fitCamera, fitBoth, headCorners, misfit, layBoard, refOf, projectHead, shiftOne, viewAt, cellSize as cellPx, DEFAULT_CAM, NO_SHIFT, FREE } from './camera-model.js';
 
 const FIRST = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
 let known = null, knownCell = 0; // Kamera und Feldgröße aus einer früheren Sitzung
 let probe = null, cam = null, start = DEFAULT_CAM, freedom = {}, obs = [], model = new ColorModel(), view = null, img = null, H = null, shot = null, refQuality = 1, goal = 0;
 const MOST = 28; let slip = null, limit = 0.8, drift = 0, turnTry = 0, early = {}, late = {}, tries = { fen: '', list: [] };
+// Was der Deuter braucht (reader.js)
+const book = { get model() { return model; }, get ref() { return refQuality; }, last: null };
 let seek = null, cell = 0, lock = null, away = [], fast = 0, shaky = false; // fast: übliche Punktzahl der schnellen Verfolgung
 
 let sheet = null;
@@ -61,7 +64,7 @@ const api = {
   /**
    * Brett ohne jede Vorgabe suchen. view: Matrix Raum -> Kopf. Erst wenn zwei Bilder dasselbe Brett an derselben Stelle zeigen, gilt es als gefunden.
    */
-  find({ image, view: v, dv, dw, off, floor, wait }) {
+  find({ image, view: v, dv, dw, off, floor, since = 0 }) {
     img = image; const w = img.width, h = img.height, c0 = seek?.cam || known || DEFAULT_CAM; let r = null;
     if (seek) { const p = project(seek.cam, { view: v, dv, dw, off, ref: seek.ref, w, h }), t = p && trackBoard(img, cornersToH(p)); if (t) r = { ...t, crossings: t.points.length, windows: [t] }; }
     r ||= findBoard(img, c0, viewAt({ view: v, dv, dw, off }, c0));
@@ -84,10 +87,12 @@ const api = {
     // Gemerkte Feldgröße passt nicht: ein anderes Brett
     if (knownCell && seek.obs.length > 4 && Math.abs(f.size) > 0.04) { knownCell = 0; seek = null; return { found: false, near: true, crossings: r.crossings }; }
     // Erst zeigen, wenn die Entfernung sicher ist. Falsche Tiefe sieht aus, als würden die Linien über das Brett rutschen.
-    if (seek.n < 2 || (f.sd > limit && wait)) return { found: false, near: true, sd: f.sd, lag: f.lag, n: seek.obs.length, crossings: r.crossings };
+    // Mit der Zeit etwas nachsichtiger, aber nie eine unmögliche Lage nehmen. Dann lieber mit frischen Bildern von vorn messen.
+    const odd = oddness(f), most = since < 14000 ? limit : since < 24000 ? 1.3 : 2; if (odd > 2.8 && seek.obs.length >= 20 && f.sd < 3 && seek.n % 24 === 0) { seek = null; return { found: false, near: true, sd: 3, crossings: r.crossings }; }
+    if (seek.n < 2 || f.sd > most || odd > 2.8) return { found: false, near: true, sd: f.sd, lag: f.lag, n: seek.obs.length, crossings: r.crossings };
     // Gefunden: ab hier gilt dieses Brett
     obs = seek.obs; start = known || DEFAULT_CAM; freedom = known ? { loose: seek.free, tight: 0.3 } : { loose: seek.free }; cam = f; cell = seek.cell; shot = local; H = cornersToH(o.px); goal = 0; setSign(1);
-    const b = bake(), m = mul4(seek.m, b.m); seek = null; return { found: true, pose: { m, cell: b.cell }, sd: f.sd, camera: cam, score: r.windows[0].score, corners: o.px };
+    const b = bake(), m = mul4(seek.m, b.m); seek = null; return { found: true, pose: { m, cell: b.cell }, sd: f.sd, fit: [f.cost / obs.length, ...['f', 'yaw', 'pitch', 'roll', 'tx', 'ty', 'tz', 'lag', 'dx', 'dy', 'dz', 'turn', 'size'].map((k) => f[k])].map((x) => +x.toFixed(3)), camera: cam, score: r.windows[0].score, corners: o.px };
   },
   /** Brett im Bild suchen. ref: Ecken a1, h1, h8, a8 im System des gezogenen Vierecks, view: Matrix von dort in den Kopf. */
   locate({ image, view: v, dv, dw, off, ref, wide, fen }) {
@@ -115,18 +120,18 @@ const api = {
   },
   /** Eine komplette Ablesung am Stück: Brett nachmessen, Lage bestätigen, Stellung deuten. */
   look({ keep, least, ...a }) {
-    const loc = this.locate({ ...a, wide: false }); if (!loc || loc.score < least) return { loc: loc && { score: loc.score } }; view = new View(img, H, { focal: cam.f * img.width }); const before = lastLook; let read = this.explain(a);
+    const loc = this.locate({ ...a, wide: false }); if (!loc || loc.score < least) return { loc: loc && { score: loc.score } }; view = new View(img, H, { focal: cam.f * img.width }); const before = book.last; let read = this.explain(a);
     // Passt gar nichts, obwohl sich nichts bewegt? Dann ist das Gitter vielleicht schräg ein Feld weiter eingerastet, dort sieht das Muster gleich aus. Die Figuren verraten die richtige Lage.
-    if (read.quality < 0.65 && (slip || read.moving <= 4)) {
+    if (read.quality < 0.65 && (slip || read.moving.length <= 4)) {
       const from = loc.corners, h0 = H, v0 = view; let best = null;
       for (const [i, j] of slip ? [slip] : [[1, 1], [1, -1], [-1, 1], [-1, -1], [2, 0], [-2, 0], [0, 2], [0, -2]]) { const px = moveCorners(from, 0, i, j), h = cornersToH(px), v = new View(img, h, { focal: cam.f * img.width }), q = explain(v, model, a.fen, { maxPlies: 0 })[0].quality / refQuality; if (!best || q > best.q) best = { q, px, h, v, by: [i, j] }; }
-      if (best.q > 0.8 && best.q > read.quality + 0.25) { loc.corners = best.px; H = best.h; view = best.v; slip = best.by; lastLook = before; read = this.explain(a); } else { H = h0; view = v0; slip = null; }
+      if (best.q > 0.8 && best.q > read.quality + 0.25) { loc.corners = best.px; H = best.h; view = best.v; slip = best.by; book.last = before; read = this.explain(a); } else { H = h0; view = v0; slip = null; }
     } else if (read.quality > 0.8) slip = null;
-    shaky = read.quality < 0.6; const b = read.best[0], clean = !b.moves.length && !b.tag && read.quality > 0.93 && b.misfit[0] < 1.4 && read.moving <= 2;
+    shaky = read.quality < 0.6; const b = read.best[0], clean = !b.moves.length && !b.tag && read.quality > 0.93 && b.misfit[0] < 1.4 && read.moving.length <= 2;
     return { loc: { score: loc.score, corners: loc.corners }, acc: this.accept({ px: loc.corners, score: loc.score, keep, clean }), read };
   },
   /** Nur für Tests: Messpunkte herausgeben, Genauigkeitsgrenze ändern. */
-  dump(a) { if (a?.limit) limit = a.limit; return { obs: seek?.obs || obs, m: seek?.m, cell: seek?.cell || cell, free: seek?.free }; },
+  dump(a) { if (a?.limit) limit = a.limit; return { cam: cam && { ...cam, sd: cam.sd, cost: cam.cost / Math.max(1, obs.length) }, obs: seek?.obs || obs, m: seek?.m, cell: seek?.cell || cell, free: seek?.free }; },
   setH({ H: h }) { H = h; view = null; },
   /** Lage bestätigen: Kameramodell nachziehen. */
   /** clean = Brett frei und Stellung wie erwartet. Mit Hand im Bild zählen die Messpunkte nicht, sonst springen die Linien. */
@@ -148,7 +153,7 @@ const api = {
       if (clean && (obs.length < 12 || near > 0.05 || drift >= 4)) { obs.push(o); if (obs.length > MOST) obs.splice(spare(), 1); if (drift >= 4) for (let i = 0; i < 2; i++) obs.push({ ...o }); cam = fit(); if (drift >= 4) drift = 0; }
     }
     if (moved) { cam = fit(); view = null; } view ||= new View(img, H, { focal: cam.f * img.width });
-    return { show: settle(moved), camera: cam, moved, pose, n: obs.length, sd: cam.sd };
+    return { show: settle(moved), camera: cam, moved, pose, n: obs.length, sd: cam.sd, size: cell * Math.exp(cam.size || 0), odd: oddness(cam) };
   },
   /**
    * Selbst anfangen: Brett suchen, Farben lernen und prüfen, ob die Stellung wirklich so auf dem Brett steht.
@@ -188,23 +193,26 @@ const api = {
       const bad = all.map((a, s) => [a, s]).filter(([a, s]) => a.length && (pos[s] === '.' ? mean(a) < 0.35 * mid : mean(a) < -0.65 * mid)).map((x) => x[1]); t.bad = bad; if (mid > 3.2 && !bad.length) t.fits = true;
     }
     // Schon gezogen, bevor das Brett erkannt war? Dann passt die Stellung nach einem ersten Zug besser als die Grundstellung.
-    let played = null;
+    let played = null, guess = '';
     if (first && !t.fits && !t.swap && t.mid > 3 && t.bad.length && t.bad.length <= 6) {
       const sq = (q) => q.charCodeAt(0) - 97 + (q[1] - 1) * 8; let best = null;
       for (const m of new Chess(fen).moves({ verbose: true })) if (t.bad.includes(sq(m.to)) || t.bad.includes(sq(m.from))) {
         // Die Figur muss auf dem neuen Feld klar zu sehen und das alte klar leer sein
-        const u = judge(t.corners, 15, m.after), v = (q) => u.vals.find((x) => x.s === sq(q))?.v ?? -9; if (v(m.to) > 0.3 * u.mid && v(m.from) > 0.3 * u.mid && u.bad.length <= 4 && u.mid > 3.5 && !u.swap && u.rank > t.rank + 1.5 && (!best || u.rank > best.u.rank)) best = { u, m }; }
-      if (best) { early = early.san === best.m.san ? { san: best.m.san, n: early.n + 1 } : { san: best.m.san, n: 1 }; if (early.n >= 2) { t = best.u; played = best.m.san; now = best.m.after; } } else early = {};
+        const u = judge(t.corners, 15, m.after), v = (q) => u.vals.find((x) => x.s === sq(q))?.v ?? -9; if (v(m.to) > 0.3 * u.mid && v(m.from) > 0.3 * u.mid && u.bad.length <= 4 && u.mid > 3.5 && !u.swap && u.rank > t.rank + 1.5 && (!best || u.rank > best.u.rank)) best = { u, m }; if (guess.length < 160) guess += ` ${m.san}:${v(m.to).toFixed(1)}/${v(m.from).toFixed(1)}/${u.mid.toFixed(1)}/${u.bad.length}/${u.rank.toFixed(1)}`; }
+      // Bei grellem Licht ist das verlassene Feld manchmal unklar. Steht auf dem Zielfeld sicher eine Figur und sonst passt alles, reichen dafür mehr Bilder.
+      let weak = false; if (!best) for (const m of new Chess(fen).moves({ verbose: true })) if (t.bad.length === 1 && t.bad[0] === sq(m.to)) {
+        const u = judge(t.corners, 15, m.after), v = (q) => u.vals.find((x) => x.s === sq(q))?.v ?? -9; if (v(m.to) > 0.6 * u.mid && v(m.from) > 0 && u.bad.every((s) => s === sq(m.from)) && u.mid > 3.5 && !u.swap && u.rank > t.rank - 0.5 && (!best || u.rank > best.u.rank)) { best = { u, m }; weak = true; } }
+      if (best) { early = early.san === best.m.san ? { san: best.m.san, n: early.n + 1 } : { san: best.m.san, n: 1 }; if (early.n >= (weak ? 4 : 2)) { t = best.u; if (weak) t.fits = true; played = best.m.san; now = best.m.after; } } else early = {};
     }
     // Mehrere Züge verpasst (Brett war weg, Kamera neu gestartet): mit den erkennbaren Farben die Zugfolge suchen
     if (!t.fits && !t.swap && !played && tries.list.length >= 2 && t.mid > 2.5 && t.bad.length && t.bad.length <= 9 && t.hidden <= 2) {
-      const e = explain(t.V, t.m, fen, { maxPlies: 5, beam: 40 })[0], u = e.moves.length ? judge(t.corners, 15, e.fen) : null;
-      if (u && u.rank > t.rank + 1.5 && u.bad.length <= 1 && !u.swap) { const k = e.moves.join(' '); late = late.k === k ? { k, n: late.n + 1 } : { k, n: 1 }; if (late.n >= 2) { t = u; t.fits = true; played = e.moves; now = e.fen; late = {}; } }
+      const e = explain(t.V, t.m, fen, { maxPlies: 5, beam: 40 })[0], u = e.moves.length ? judge(t.corners, 15, e.fen) : null; guess += ` | ${e.moves.join(' ')} m${e.margin.toFixed(1)} ${u ? u.bad.length + '/' + u.rank.toFixed(1) : ''}`;
+      if (u && u.rank > t.rank + 1.5 && u.bad.length <= 1 && !u.swap && e.margin > 1.5 + e.moves.length * 0.5) { const k = e.moves.join(' '); late = late.k === k ? { k, n: late.n + 1 } : { k, n: 1 }; if (late.n >= 3) { t = u; t.fits = true; played = e.moves; now = e.fen; late = {}; } }
     }
     const ok = r.score > 6 && t.fits && !t.swap; H = t.h2; view = t.V; if (ok) tries.list = [];
     if (!cam) { if (r.score > 14) probe = c; else if (r.score < 9) probe = null; } // die Kamera ist damit grob bekannt, der nächste Versuch geht schneller
     if (ok) { model = t.m; if (!cam) { obs = [o]; cam = fitBoth(obs); start = DEFAULT_CAM; freedom = {}; } goal = r.score; fast = 0; shaky = false; refQuality = Math.max(0.2, explain(view, model, now, { maxPlies: 0 })[0].quality); early = {}; }
-    return { ok, played, swap: !cam && t.fits && t.swap, score: r.score, bad: t.bad, hidden: t.hidden, mid: t.mid, corners: t.corners, show: cam && settle(!!pose), camera: cam, pose, sd: cam?.sd, turned: getSign() < 0 };
+    return { ok, played, guess: `${t.mid.toFixed(1)}/${t.bad.length}/${t.rank.toFixed(1)}${guess}`, swap: !cam && t.fits && t.swap, score: r.score, bad: t.bad, hidden: t.hidden, mid: t.mid, corners: t.corners, show: cam && settle(!!pose), camera: cam, pose, sd: cam?.sd, turned: getSign() < 0 };
   },
   /** Ecken des Bretts im aktuellen Bild, gefunden ohne Vorgabe und passend zur erwarteten Stelle benannt. */
   nearest() {
@@ -216,30 +224,18 @@ const api = {
     if (weight >= 1) refQuality = Math.max(0.2, explain(view, model, fen, { maxPlies: 0 })[0].quality);
   },
   /** back: Stellungen vor den letzten Zügen (jüngste zuerst). flip: dieselbe Stellung, andere Farbe am Zug. sure = auch ohne Auffälligkeit alles vergleichen. */
-  explain({ fen, maxPlies, back = [], flip = null, sure = false, deep = false }) {
-    let all = explain(view, model, fen, deep ? { maxPlies: 5, beam: 40, roots: [...back.map((f, i) => ({ fen: f, tag: 'back' + (i + 1), cost: 2 + i * 0.3, plies: i < 4 ? 4 : 5, width: 20 })), ...(flip ? [{ fen: flip, tag: 'flip', cost: 3.5, plies: 1 }] : []), ...(fen.startsWith(FIRST) ? [] : [{ fen: FIRST + ' w KQkq - 0 1', tag: 'neu', cost: 4, plies: 2 }])] } : { maxPlies });
-    // Ein klarer, sauberer Zug braucht den Vergleich mit früheren Stellungen nicht
-    const plain = !sure && all[0].moves.length === 1 && all[0].margin > 6 && all[0].misfit[0] < 1.3 && all[0].misfit[2] < 1 && all[0].quality > 0.9 * refQuality;
-    if (!plain && !deep && (back.length || flip) && (sure || all[0].moves.length || all[0].misfit[0] >= 1.3)) all = explain(view, model, fen, { maxPlies, roots: [...back.map((f, i) => ({ fen: f, tag: 'back' + (i + 1), cost: 2, plies: i + 1 })), ...(flip ? [{ fen: flip, tag: 'flip', cost: 3.5, plies: 1 }] : [])] });
-    const moving = stir();
-    // Felder, die nicht im Bild sind: Dort kann niemand etwas gesehen haben
-    const pos = posOf(fen), hidden = []; for (let s = 0; s < 64; s++) { const m = view.mask(s, pos[s] === '.' ? 'p' : pos[s].toLowerCase()); let n = 0; for (const k of m) if (view.feat[k * 4] >= 0) n++; if (n < m.length * 0.6) hidden.push(s); }
-    return { best: all.slice(0, 4), quality: all[0].quality / refQuality, hidden, moving };
+  explain(a) { return readBoard(book, view, eyeOf(shot.view), a); },
+  /** Das Brett gilt ab jetzt andersherum. ask: Nur drehen, wenn die Figuren andersherum besser passen, sonst steht es schon richtig. */
+  turn({ fen, ask = false, ...a }) {
+    if (a.image && cam) this.locate({ ...a, fen, wide: false }); // frisches Bild, das letzte kann von vor dem Drehen sein
+    if (!cam || !img || !H) return { turned: false, blind: true };
+    if (ask) { const q = (h) => explain(new View(img, h, { focal: cam.f * img.width }), model, fen, { maxPlies: 0 })[0].quality; if (q(H) >= q(cornersToH(moveCorners(hToCorners(H), 2, 0, 0)))) return { turned: false }; }
+    const pose = bake(2, 0, 0); H = cornersToH(moveCorners(hToCorners(H), 2, 0, 0)); view = new View(img, H, { focal: cam.f * img.width }); model = new ColorModel(); model.learn(view, posOf(fen), 1);
+    refQuality = Math.max(0.2, explain(view, model, fen, { maxPlies: 0 })[0].quality); book.last = null; cam = fit(); return { turned: true, pose, show: settle(true) };
   },
 };
-/** Auf wie vielen Feldern hat sich seit der letzten Ablesung etwas geändert? Solange eine Hand unterwegs ist, sind es viele. */
-let lastLook = null;
 /** Blickrichtung vom Brett zum Kopf (Einheitsvektor in Brettrichtung). */
 function eyeOf(v) { const p = [0, 1, 2].map((i) => -(v[i * 4] * v[12] + v[i * 4 + 1] * v[13] + v[i * 4 + 2] * v[14])), l = Math.hypot(...p) || 1; return p.map((x) => x / l); }
-function stir() {
-  const sum = new Float32Array(192), n = new Float32Array(64), F = view.feat; for (let k = 0; k < view.square.length; k++) { const s = view.square[k]; if (s > 63 || F[k * 4] < 0) continue; n[s]++; for (let c = 0; c < 3; c++) sum[s * 3 + c] += F[k * 4 + c]; }
-  const now = sum.map((v, i) => v / (n[(i / 3) | 0] || 1)), was = lastLook, eye = eyeOf(shot.view); lastLook = { now, n, eye }; if (!was) return 64;
-  // Bewegt sich der Kopf, verdecken die Figuren andere Stellen: Das ist keine Hand. Je größer der Blickwinkel dazwischen, desto großzügiger.
-  const slack = 1 + Math.min(2, Math.hypot(...eye.map((x, i) => x - was.eye[i])) / 0.05);
-  // Belichtung herausrechnen: Der übliche Unterschied aller Felder ist keine Bewegung
-  const d = []; for (let s = 0; s < 64; s++) if (n[s] > 20 && was.n[s] > 20) d.push(now[s * 3] / (was.now[s * 3] || 1)); if (d.length < 20) return 64; const g = [...d].sort((a, b) => a - b)[d.length >> 1]; let c = 0;
-  for (let s = 0; s < 64; s++) if (n[s] > 20 && was.n[s] > 20 && (Math.abs(now[s * 3] / g - was.now[s * 3]) > 11 * slack || Math.abs(now[s * 3 + 1] - was.now[s * 3 + 1]) + Math.abs(now[s * 3 + 2] - was.now[s * 3 + 2]) > 0.13 * slack)) c++; return c;
-}
 /** Welche Aufnahme sagt am wenigsten Neues? Verschiedene Blickwinkel behalten, Doppelte weglassen (die neueste bleibt). */
 const unlike = (a, b) => Math.hypot(a[12] - b[12], a[13] - b[13], a[14] - b[14]) + 0.4 * Math.hypot(a[2] - b[2], a[6] - b[6], a[10] - b[10]) + 0.4 * Math.hypot(a[0] - b[0], a[4] - b[4], a[8] - b[8]);
 function spare(list = obs) {

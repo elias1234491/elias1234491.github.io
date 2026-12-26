@@ -68,7 +68,7 @@ export function drawMiniBoard(s, pos, x, y, size, { flip = false, move = null, z
   c.restore();
 }
 
-export const de = (san) => san.replace(/[KQRBN]/g, (m) => ({ K: 'K', Q: 'D', R: 'T', B: 'L', N: 'S' }[m]));
+export { de } from './referee.js';
 /** Bewertung aus Sicht von Weiß als Text. */
 export function evalText(cp, mate) {
   if (mate !== null && mate !== undefined) return mate === 0 ? '#' : `Matt in ${Math.abs(mate)}`;

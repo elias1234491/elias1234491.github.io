@@ -1,0 +1,5 @@
+// Kleiner Webserver zum Ausprobieren: node tests/serve.mjs [port]
+import http from 'http'; import fs from 'fs'; import path from 'path'; import { fileURLToPath } from 'url';
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'), T = { html: 'text/html', js: 'text/javascript', mjs: 'text/javascript', wasm: 'application/wasm', woff2: 'font/woff2', jpg: 'image/jpeg', png: 'image/png' };
+export const serve = (port) => new Promise((r) => { const s = http.createServer((q, a) => { let f = path.normalize(path.join(root, decodeURIComponent(q.url.split('?')[0]))); if (!f.startsWith(root)) { a.writeHead(403); return a.end(); } if (f.endsWith('/') || f === root) f = path.join(f, 'index.html'); fs.readFile(f, (e, d) => { if (e) { a.writeHead(404); return a.end(); } a.writeHead(200, { 'content-type': T[f.split('.').pop()] || 'text/plain' }); a.end(d); }); }).listen(port, '127.0.0.1', () => r(s)); });
+if (process.argv[1] === fileURLToPath(import.meta.url)) { const p = +process.argv[2] || 8080; await serve(p); console.log('http://localhost:' + p); }

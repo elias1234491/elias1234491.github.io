@@ -1,0 +1,51 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>Simulator</title>
+<style>@font-face{font-family:Figtree;src:url(../vendor/figtree.woff2) format('woff2');font-weight:300 900}html,body{margin:0;height:100%;overflow:hidden;background:#000}#room{position:fixed;inset:0}</style>
+<script type="importmap">{"imports":{"three":"../vendor/three.module.js"}}</script></head><body><canvas id="room"></canvas>
+<script type="module">
+import * as THREE from 'three';
+import { XRDevice, metaQuest3 } from '../node_modules/iwer/build/iwer.module.js';
+const q = new URLSearchParams(location.search), dev = new XRDevice(metaQuest3); dev.installRuntime({ forceInstall: true }); dev.stereoEnabled = false; dev.fovy = 1.3;
+// ---------- Raum mit Holzbrett ----------
+const rnd = (() => { let s = 5; return () => ((s = (s * 16807) % 2147483647) / 2147483647); })();
+const wood = (base, contrast, seed) => { const c = document.createElement('canvas'); c.width = c.height = 256; const x = c.getContext('2d'); x.fillStyle = base; x.fillRect(0, 0, 256, 256); for (let i = 0; i < 90; i++) { x.strokeStyle = `rgba(${rnd() > .5 ? '40,20,5' : '255,230,190'},${contrast * rnd()})`; x.lineWidth = 1 + rnd() * 4; const y = rnd() * 256, a = rnd() * 14; x.beginPath(); for (let k = 0; k <= 256; k += 16) x.lineTo(k, y + a * Math.sin(k / 60 + i)); x.stroke(); } const t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping; return t; };
+const room = new THREE.Scene(); room.background = new THREE.Color('#8f8a82'); const S = 0.055, TOP = 0.75;
+const mat = (map, r = .55) => new THREE.MeshStandardMaterial({ map, roughness: r }); const add = (g, m, x, y, z, p = room) => { const o = new THREE.Mesh(g, m); o.position.set(x, y, z); o.castShadow = o.receiveShadow = true; p.add(o); return o; };
+const theme = q.get('theme') === 'contrast' ? ['#efe9dc', '#4a6b4f', '#f4ecd8', '#26231f'] : ['#d9b481', '#80502f', '#e8cc98', '#46241a'];
+add(new THREE.BoxGeometry(1.8, .04, 1.1), mat(wood(q.get('table') || '#3d3a38', .12), .8), 0, TOP - .045, -.45); add(new THREE.PlaneGeometry(6, 6), mat(wood('#857a6c', .1)), 0, 0, 0).rotation.x = -Math.PI / 2; add(new THREE.PlaneGeometry(6, 4), mat(wood('#8d8a84', .04), 1), 0, 1.5, -2.2);
+const B = new THREE.Group(); B.position.set(.01, TOP, -.42); B.rotation.y = +(q.get('rot') || .06); room.add(B);
+add(new THREE.BoxGeometry(S * 9.2, .025, S * 9.2), mat(wood('#5d3820', .2)), 0, -.0135, 0, B);
+const L = mat(wood(theme[0], .18)), D = mat(wood(theme[1], .22)), WM = mat(wood(theme[2], .12), .35), BM = mat(wood(theme[3], .2), .35);
+for (let i = 0; i < 64; i++) { const g = new THREE.PlaneGeometry(S, S), u = g.attributes.uv; const ou = rnd(), ov = rnd(); for (let k = 0; k < 4; k++) u.setXY(k, u.getX(k) * .5 + ou, u.getY(k) * .5 + ov); const m = add(g, ((i & 7) + (i >> 3)) & 1 ? L : D, ((i & 7) - 3.5) * S, 0, (3.5 - (i >> 3)) * S, B); m.rotation.x = -Math.PI / 2; m.castShadow = false; }
+const PR = { p: [[.27, 0], [.27, .08], [.2, .14], [.12, .3], [.1, .5], [.17, .54], [.1, .58], [.15, .68], [.15, .76], [.09, .85], [0, .88]], r: [[.31, 0], [.31, .1], [.22, .18], [.17, .35], [.16, .7], [.23, .78], [.23, .98], [.15, .98], [.15, .9], [0, .9]], b: [[.31, 0], [.31, .1], [.2, .18], [.12, .4], [.1, .8], [.19, .86], [.11, .9], [.17, 1.05], [.1, 1.24], [.04, 1.27], [.04, 1.33], [0, 1.35]], q: [[.34, 0], [.34, .12], [.22, .22], [.14, .5], [.12, 1.08], [.22, 1.14], [.13, 1.18], [.22, 1.42], [.1, 1.42], [.05, 1.52], [0, 1.54]], k: [[.34, 0], [.34, .12], [.22, .22], [.15, .5], [.13, 1.18], [.23, 1.24], [.14, 1.28], [.21, 1.5], [.05, 1.54], [0, 1.55]], n: [[.31, 0], [.31, .1], [.24, .2], [.19, .28], [0, .3]] };
+const V2 = (a) => a.map(([r, h]) => new THREE.Vector2(r * S, h * S)), geo = Object.fromEntries(Object.entries(PR).map(([k, v]) => [k, new THREE.LatheGeometry(V2(v), 28)]));
+const hs = new THREE.Shape(); [[-.2, .25], [-.12, .55], [-.02, .62], [-.26, .62], [-.3, .72], [-.1, .98], [-.06, 1.12], [.04, 1.02], [.2, .85], [.22, .5], [.18, .25]].forEach(([x, y], i) => hs[i ? 'lineTo' : 'moveTo'](x * S, y * S)); const headG = new THREE.ExtrudeGeometry(hs, { depth: .16 * S, bevelSize: .03 * S, bevelThickness: .04 * S, bevelSegments: 3 }); headG.translate(0, 0, -.08 * S);
+const cross = [new THREE.BoxGeometry(.05 * S, .2 * S, .05 * S), new THREE.BoxGeometry(.15 * S, .05 * S, .05 * S)];
+let men = new THREE.Group(); B.add(men);
+const arm = new THREE.Group(), skin = new THREE.MeshStandardMaterial({ color: '#c98f6b', roughness: .7 }); arm.visible = false; B.add(arm);
+{ const cap = (r, l, x, y, z, rx, rz = 0) => { const m = add(new THREE.CapsuleGeometry(r, l, 6, 14), skin, x, y, z, arm); m.rotation.set(rx, 0, rz); }; cap(.038, .3, .02, .17, .26, 1.25); cap(.036, .05, 0, .12, .07, 1.0); for (let i = 0; i < 4; i++) cap(.0085, .05, -.024 + i * .016, .075, .01 + Math.abs(i - 1.5) * .005, .25, (i - 1.5) * .12); cap(.01, .045, -.036, .08, .035, .5, -.5); }
+window.setHand = (sq, side = 1) => { menId++; arm.visible = sq !== null; if (sq !== null) { arm.position.set(((sq & 7) - 3.5) * S, 0, (3.5 - (sq >> 3)) * S); arm.rotation.y = side > 0 ? .25 : Math.PI + .25; } };
+let menId = 0;
+function setFen(fen) { menId++; men.clear(); let r = 7; for (const row of fen.split(' ')[0].split('/')) { let f = 0; for (const c of row) { if (c >= '1' && c <= '8') { f += +c; continue; } const t = c.toLowerCase(), m = c === t ? BM : WM, g = new THREE.Group(); g.position.set((f - 3.5 + (rnd() - .5) * .16) * S, 0, (3.5 - r + (rnd() - .5) * .16) * S); add(geo[t], m, 0, 0, 0, g); if (t === 'n') { add(headG, m, 0, 0, 0, g); g.rotation.y = (c === t ? 1 : -1) * Math.PI / 2 + (rnd() - .5); } if (t === 'k') { add(cross[0], m, 0, 1.63 * S, 0, g); add(cross[1], m, 0, 1.64 * S, 0, g); } men.add(g); f++; } r--; } }
+const sun = new THREE.DirectionalLight('#fff1dc', 2.6); sun.position.set(-.9, 2.4, .3); sun.target.position.set(0, .7, -.4); sun.castShadow = true; sun.shadow.mapSize.set(2048, 2048); Object.assign(sun.shadow.camera, { left: -.7, right: .7, top: .7, bottom: -.7 }); sun.shadow.radius = 5; room.add(sun, sun.target, new THREE.HemisphereLight('#dfe8ff', '#6b5a48', 1.5));
+// ---------- Kopfansicht (Durchsicht) ----------
+const view = new THREE.WebGLRenderer({ canvas: document.getElementById('room'), antialias: true }); view.shadowMap.enabled = true; view.setPixelRatio(devicePixelRatio); view.setSize(innerWidth, innerHeight); const eye = new THREE.PerspectiveCamera(dev.fovy * 180 / Math.PI, innerWidth / innerHeight, .02, 20);
+// ---------- Headset-Kamera mit Werten, die die App nicht kennt ----------
+const TRUE = { f: .715, yaw: .012, pitch: -.215, roll: .006, tx: .034, ty: -.02, tz: -.05 }, cr = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true }); cr.shadowMap.enabled = true; cr.setSize(1280, 960, false);
+const pcam = new THREE.PerspectiveCamera(2 * Math.atan(960 / 1280 / 2 / TRUE.f) * 180 / Math.PI, 4 / 3, .02, 20), out = document.createElement('canvas'); out.width = 1280; out.height = 960; const ox = out.getContext('2d');
+const noise = document.createElement('canvas'); noise.width = noise.height = 512; { const x = noise.getContext('2d'), d = x.createImageData(512, 512); for (let i = 0; i < d.data.length; i += 4) { const v = Math.random() * 255; d.data[i] = v; d.data[i + 1] = Math.random() * 255; d.data[i + 2] = Math.random() * 255; d.data[i + 3] = 16; } x.putImageData(d, 0, 0); }
+const headM = () => new THREE.Matrix4().compose(new THREE.Vector3().copy(dev.position), new THREE.Quaternion(dev.quaternion.x, dev.quaternion.y, dev.quaternion.z, dev.quaternion.w), new THREE.Vector3(1, 1, 1));
+let lastKey = '';
+function shootCam() { const l = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(TRUE.pitch, TRUE.yaw, TRUE.roll, 'YXZ')).setPosition(TRUE.tx, TRUE.ty, TRUE.tz), m = headM().multiply(l); m.decompose(pcam.position, pcam.quaternion, pcam.scale); const key = m.elements.join() + menId; if (key !== lastKey) { lastKey = key; cr.render(room, pcam); } ox.filter = 'blur(.7px)'; ox.drawImage(cr.domElement, 0, 0); ox.filter = 'none'; const dx = Math.random() * 512, dy = Math.random() * 512; for (let x = -dx; x < 1280; x += 512) for (let y = -dy; y < 960; y += 512) ox.drawImage(noise, x, y); }
+const tick = window.simTick = () => shootCam();
+// Durchsicht aus genau dem Auge, das der Simulator zeigt
+window.simRoom = () => { const c = app.renderer.xr.getCamera().cameras[0]; if (c) { eye.matrixAutoUpdate = false; eye.matrix.copy(c.matrixWorld); eye.projectionMatrix.copy(c.projectionMatrix); eye.projectionMatrixInverse.copy(c.projectionMatrix).invert(); eye.matrixWorld.copy(c.matrixWorld); eye.matrixWorldInverse.copy(c.matrixWorld).invert(); eye.matrixWorldAutoUpdate = false; } view.render(room, eye); }; tick();
+let camTimer; navigator.mediaDevices.getUserMedia = async (c) => { window.simConstraints = c; camTimer ||= setInterval(tick, 180); return out.captureStream(10); };
+window.SIM = { dev, B, S, TOP, setFen, room, THREE, out, sun };
+setFen('rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR'); dev.position.set(0, 1.26, .08);
+await document.fonts.load('700 40px Figtree'); if (q.get('single')) { // die gebaute Einzeldatei statt der Quelldateien prüfen
+  const d = new DOMParser().parseFromString(await (await fetch('../brettblick.html')).text(), 'text/html');
+  for (const id of ['w-vision', 'w-engine']) document.body.append(document.adoptNode(d.getElementById(id)));
+  for (const s of d.querySelectorAll('script:not([type])')) { const n = document.createElement('script'); n.textContent = s.textContent; document.body.append(n); }
+}
+const { App } = window.BRETTBLICK?.app || await import('../src/main.js'); window.app = new App(); window.ready = true;
+</script></body></html>

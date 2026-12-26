@@ -16,6 +16,8 @@ export class Camera {
   get track() { return this.stream?.getVideoTracks()[0]; }
   get live() { return this.track?.readyState === 'live'; }
   open() { return this.live ? Promise.resolve() : (this.opening ||= this.#open().finally(() => { this.opening = null; })); }
+  /** Bietet der Browser inzwischen eine nach außen gerichtete Kamera an? Fragt nichts und stört nicht. */
+  async offered() { if (this.deviceId) return true; const l = await navigator.mediaDevices?.enumerateDevices?.().catch(() => []) || []; return l.some((d) => d.kind === 'videoinput' && OUTWARD.test(d.label)); }
   close() { this.stream?.getTracks().forEach((t) => t.stop()); this.stream = null; }
   async #open() {
     const md = navigator.mediaDevices; if (!md?.getUserMedia) throw new CameraError('none', 'kein getUserMedia', []);
@@ -46,13 +48,40 @@ export class Camera {
   #count() { return (this.video.getVideoPlaybackQuality?.().totalVideoFrames || 0) + this.video.currentTime; }
   #draw(src, w, h) { this.canvas.width = w; this.canvas.height = h; this.ctx.drawImage(src, 0, 0); }
   /** Nächstes frisches Bild mit geschätztem Aufnahmezeitpunkt. */
-  async grab() {
+  /**
+   * Bilder direkt vom Kamerastrom, mit dem Zeitstempel der Aufnahme. Über das Video-Element ist nur bekannt, wann ein Bild ankam, und das
+   * schwankt um viele Millisekunden: Bei bewegtem Kopf lägen die Linien jedes Mal woanders. Gibt es das im Browser nicht, bleibt null.
+   */
+  async #stamped() {
+    const track = this.track; if (!globalThis.MediaStreamTrackProcessor || !track || this.noFeed === track) return null;
+    if (this.feed?.track !== track) {
+      const feed = this.feed = { track, frame: null, delay: Infinity, n: 0 }, own = track.clone();
+      (async () => {
+        const reader = new MediaStreamTrackProcessor({ track: own }).readable.getReader();
+        while (this.feed === feed && track.readyState === 'live') {
+          const { value, done } = await reader.read(); if (done) break; const now = performance.now(), ts = value.timestamp / 1000;
+          // Der schnellste Weg eines Bildes bis hierher ist der verlässliche: alles darüber war Warten in einer Schlange
+          feed.delay = Math.min(feed.delay, now - ts); feed.frame?.close(); feed.frame = value; feed.ts = ts; feed.n++;
+        }
+        feed.frame?.close(); feed.frame = null; own.stop(); reader.cancel().catch(() => {});
+      })().catch(() => { this.noFeed = track; own.stop(); });
+    }
+    const f = this.feed, t0 = performance.now(), most = f.n ? 500 : 1500; while (!f.frame && performance.now() - t0 < most && this.noFeed !== track) await wait(4);
+    if (!f.frame) { this.noFeed = track; this.feed = null; return null; }
+    const bitmap = f.frame; f.frame = null; return { bitmap, time: f.ts + f.delay - LATENCY };
+  }
+  /** soft: Bild als ImageBitmap liefern. Das Auslesen der Bildpunkte macht dann der Worker, sonst stockt dabei kurz die Darstellung im Headset. */
+  async grab(soft = false) {
+    if (soft) { const f = await this.#stamped(); if (f) return f; }
     const v = this.video; if (v.paused) v.play().catch(() => {});
     // Im AR-Modus malt der Browser die Seite nicht, requestVideoFrameCallback meldet sich dann nie. Deshalb auch selbst nachsehen.
     let fresh = false, time = 0; const n = this.#count(), t0 = performance.now();
     v.requestVideoFrameCallback?.((now, m) => { if (!fresh) time = m.captureTime || 0; fresh = true; });
     while (!fresh && performance.now() - t0 < 400) { await wait(8); if (this.#count() !== n) { await wait(0); fresh = true; } }
     time ||= performance.now() - LATENCY;
+    if (soft && fresh && v.videoWidth && !this.noBitmap) {
+      try { const bitmap = await Promise.race([createImageBitmap(v), wait(500)]); if (bitmap) return { bitmap, time }; this.noBitmap = true; } catch { this.noBitmap = true; }
+    }
     if (v.videoWidth) this.#draw(v, v.videoWidth, v.videoHeight);
     if (!fresh || !v.videoWidth) {
       // Video steht: Bild direkt vom Sensor holen, sonst nur nehmen, was sich wirklich verändert hat

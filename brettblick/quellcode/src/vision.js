@@ -113,7 +113,10 @@ const EDGES = edgeSamples(0.13, [0.14, 0.32, 0.5, 0.68, 0.86]);
 // Für die Feinstufe dicht an der Kante: weiter weg gäbe es ein Plateau, auf dem kleine Fehler nicht auffallen
 const FINE = [0.07, 0.035].map((e) => edgeSamples(e, [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]));
 
-function gridScore(g, H, edges = EDGES, cap = 40) {
+// Liegt das echte Brett um 90 Grad gedreht (a1 hell), sind hell und dunkel vertauscht.
+let SIGN = 1; export const setSign = (v) => { SIGN = v; }; export const getSign = () => SIGN;
+
+export function gridScore(g, H, edges = EDGES, cap = 40, flip = SIGN) {
   const { width: w, height: h, data } = g;
   const at = (x, y) => {
     const q = H[6] * x + H[7] * y + H[8];
@@ -126,7 +129,7 @@ function gridScore(g, H, edges = EDGES, cap = 40) {
   const sum = (list) => {
     let s = 0;
     for (const [x1, y1, x2, y2, sg] of list) {
-      const d = (at(x1, y1) - at(x2, y2)) * sg;
+      const d = (at(x1, y1) - at(x2, y2)) * sg * flip;
       if (d === d) s += d > cap ? cap : d < -cap ? -cap : d;
     }
     return s / list.length;
@@ -153,7 +156,7 @@ function warp(p) {
  * search = wie weit (in Feldbreiten) die Schätzung daneben liegen darf.
  * Liefert { H, score } mit H in Pixeln des übergebenen Bildes.
  */
-export function refineBoard(img, H0, search = 0.7) {
+export function refineBoard(img, H0, search = 0.7, quick = false) {
   const c = hToCorners(H0), side = Math.hypot(c[0][0] - c[1][0], c[0][1] - c[1][1]) + Math.hypot(c[2][0] - c[3][0], c[2][1] - c[3][1]);
   const sq = side / 16, gray = grayOf(img);
   const coarse = blur(gray, Math.round(sq * 0.12)), fine = blur(gray, Math.round(sq * 0.04));
@@ -166,7 +169,7 @@ export function refineBoard(img, H0, search = 0.7) {
     return p;
   };
   const cand = [], st = 0.2, n = Math.ceil(search / st);
-  for (let i = -n; i <= n; i++) for (let j = -n; j <= n; j++) for (const rot of [-0.05, 0, 0.05]) for (const sc of [0.94, 1, 1.06]) {
+  for (let i = -n; i <= n; i++) for (let j = -n; j <= n; j++) for (const rot of quick ? [0] : [-0.05, 0, 0.05]) for (const sc of quick ? [1] : [0.94, 1, 1.06]) {
     const p = sim(i * st, j * st, rot, sc);
     cand.push([evalP(coarse, p), p]);
   }
@@ -176,12 +179,12 @@ export function refineBoard(img, H0, search = 0.7) {
   const climb = (g, p, step, minStep) => climbWith((q) => evalP(g, q), p, step, minStep);
   const starts = [];
   for (const cnd of cand) {
-    if (starts.length >= 5) break;
+    if (starts.length >= (quick ? 1 : 5)) break;
     if (starts.every((s) => Math.hypot(s[1][0] - cnd[1][0], s[1][1] - cnd[1][1], s[1][4] - cnd[1][4], s[1][5] - cnd[1][5]) > 0.35)) starts.push(cnd);
   }
   let best = [-1e9, null];
   for (const s of starts) { const r = climb(coarse, s[1], 0.12, 0.02); if (r[0] > best[0]) best = r; }
-  best = climb(fine, best[1], 0.04, 0.004);
+  if (!quick) best = climb(fine, best[1], 0.04, 0.004);
   return { H: mul3(H0, warp(best[1])), score: best[0], shift: Math.max(...best[1].map(Math.abs)) };
 }
 function climbWith(evalAt, p, step, minStep) {
@@ -254,7 +257,7 @@ export function projectionFromH(H, f, cx, cy) {
 }
 
 // ---------- Figurenformen: [Höhe, Radius] in Feldbreiten ----------
-const SHAPES = {
+export const SHAPES = {
   p: [[0, .27], [.12, .25], [.25, .15], [.5, .11], [.62, .16], [.75, .16], [.86, .08]],
   r: [[0, .31], [.15, .29], [.3, .2], [.65, .18], [.8, .23], [.98, .23]],
   n: [[0, .31], [.15, .29], [.3, .2], [.55, .23], [.8, .27], [1, .22], [1.12, .12]],

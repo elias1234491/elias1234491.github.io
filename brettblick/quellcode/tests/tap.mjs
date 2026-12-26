@@ -17,10 +17,11 @@ await page.evaluate(async () => {
     at(n, h = 0) { B.updateWorldMatrix(true, false); return new THREE.Vector3('abcdefgh'.indexOf(n[0]) - 3.5, h, 4.5 - n[1]).multiplyScalar(S).applyMatrix4(B.matrixWorld); },
     btn(id, data, s = app.panel) { const b = s.buttons.find((x) => x.id === id && (data === undefined || x.data === data)); if (!b) return null; s.mesh.updateWorldMatrix(true, false); const g = s.mesh.geometry.parameters; return new THREE.Vector3(((b.x + b.w / 2) / s.w - .5) * g.width, (.5 - (b.y + b.h / 2) / s.h) * g.height, 0).applyMatrix4(s.mesh.matrixWorld); } };
   T.look(new THREE.Vector3(0, 1.27, .1), new THREE.Vector3(.07, .76, -.4)); await app.enter(); await W(900);
+  { const b = T.btn('replace', undefined, app.hint) || T.btn('nocam', undefined, app.hint); if (b && app.state === 'search') { await T.aim(b); await T.press(); await W(300); } window.mode0 = app.state; }
   const co = (x, z) => new THREE.Vector3(x * 4 * S, 0, z * 4 * S).applyMatrix4(B.matrixWorld); B.updateWorldMatrix(true, false); await T.touch(co(-1, 1)); await T.trig(1); await T.touch(co(.2, -.2)); await T.touch(co(1, -1)); await T.trig(0); await W(700);
   await T.aim(T.btn('ok', undefined, app.hint)); await T.press(); await W(600);
 });
-console.log('Zustand nach dem Markieren:', await page.evaluate(() => app.state)); await shot('kamera-hilfe');
+console.log('Nach „Selbst markieren“:', await page.evaluate(() => window.mode0)); console.log('Zustand nach dem Markieren:', await page.evaluate(() => app.state)); await shot('kamera-hilfe');
 await page.evaluate(async () => { const b = T.btn('nocam'); if (b) { await T.aim(b); await T.press(); await T.W(300); } });
 console.log('ohne Kamera:', await page.evaluate(async () => { for (let i = 0; i < 80 && !app.lines?.length; i++) await T.W(100); return app.state + ', bester Zug sofort da: ' + (app.lines?.[0]?.san || 'nein'); })); await shot('ohne-kamera');
 const LINE = 'e4 e5 Nf3 Nc6 Bc4 Bc5 O-O Nf6 d3 d6 Bg5 h6 Bxf6 Qxf6 Nc3 O-O Nd5 Qd8 c3 Be6'.split(' ');

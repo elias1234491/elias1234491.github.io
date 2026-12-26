@@ -1,5 +1,6 @@
 // Alles, was auf dem echten Brett liegt: Rahmen, Gitter, Pfeil, Zielring.
 import * as THREE from 'three';
+import { SHAPES } from './vision.js';
 
 const flat = (o, order) => { o.renderOrder = order; return o; };
 const basic = (color, opacity = 1) => new THREE.MeshBasicMaterial({ color, transparent: true, opacity, depthTest: false, depthWrite: false, toneMapped: false, side: THREE.DoubleSide });
@@ -10,12 +11,27 @@ export const sqLocal = (s, y = 0) => new THREE.Vector3((s & 7) - 3.5, y, 3.5 - (
 export class BoardView extends THREE.Group {
   constructor() {
     super();
-    // Rahmen mit kräftigen Ecken
-    this.frame = new THREE.Group(); this.add(this.frame);
     const bar = (x, z, w, d, mat, o) => { const m = flat(new THREE.Mesh(new THREE.PlaneGeometry(w, d), mat), o); m.rotation.x = -Math.PI / 2; m.position.set(x, 0.01, z); return m; };
-    const thin = basic('#29c5ff', 0.75), thick = basic('#ffffff', 0.95);
-    for (const s of [-1, 1]) { this.frame.add(bar(0, s * 4.05, 8.1, 0.045, thin, 2), bar(s * 4.05, 0, 0.045, 8.1, thin, 2)); }
-    for (const sx of [-1, 1]) for (const sz of [-1, 1]) this.frame.add(bar(sx * 3.7, sz * 4.08, 0.86, 0.1, thick, 3), bar(sx * 4.08, sz * 3.7, 0.1, 0.86, thick, 3));
+    // Jede Linie des Bretts: 9 längs, 9 quer, mit dunklem Saum, damit sie auf hellem und dunklem Holz zu sehen sind
+    this.lineMat = new THREE.ShaderMaterial({
+      transparent: true, depthTest: true, depthWrite: false, toneMapped: false, side: THREE.DoubleSide, uniforms: { sweep: { value: 1 }, live: { value: 0 }, glow: { value: 0 } },
+      vertexShader: 'varying vec2 p; void main(){ p = position.xy; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.); }',
+      fragmentShader: `uniform float sweep, live, glow; varying vec2 p;
+        float line(vec2 q, float w, vec2 aa){ vec2 d = abs(fract(q + .5) - .5), a = 1. - smoothstep(vec2(w) - aa * .5, vec2(w) + aa, d); return max(a.x, a.y); }
+        float edge(vec2 q, float w, vec2 aa){ vec2 d = abs(abs(q) - 4.), a = 1. - smoothstep(vec2(w) - aa * .5, vec2(w) + aa, d); return max(a.x * step(abs(q.y), 4. + w), a.y * step(abs(q.x), 4. + w)); }
+        void main(){
+          vec2 aa = fwidth(p); float in4 = step(max(abs(p.x), abs(p.y)), 4.02), l = max(line(p, .013, aa) * in4, edge(p, .045, aa)), h = max(line(p, .05, aa) * in4, edge(p, .1, aa));
+          vec2 c = abs(abs(p) - 4.); float corner = step(3.25, min(abs(p.x), abs(p.y))) * edge(p, .06, aa);
+          float front = sweep * 9.6 - 4.8, on = smoothstep(front + .05, front - .25, p.y), band = exp(-pow((p.y - front) * 2.2, 2.)) * step(sweep, .999) * step(max(abs(p.x), abs(p.y)), 4.);
+          vec3 col = mix(vec3(1., .72, .22), vec3(.16, .8, 1.), live); col = mix(col, vec3(1.), max(corner, .25 + .5 * glow));
+          float a = max(l * .95, h * .32); vec3 rgb = mix(vec3(0., .06, .1), col, l); gl_FragColor = vec4(mix(rgb, vec3(.6, .95, 1.), band), max(a * on, band * .55));
+          #include <colorspace_fragment>
+        }`,
+    });
+    this.lines = flat(new THREE.Mesh(new THREE.PlaneGeometry(8.6, 8.6), this.lineMat), 1); this.lines.rotation.x = -Math.PI / 2; this.lines.position.y = 0.008; this.lines.frustumCulled = false; this.add(this.lines);
+    // Unsichtbare Figuren an den echten Plätzen: Sie verdecken die Linien dahinter, so liegen die Linien wirklich AUF dem Brett
+    this.ghosts = new THREE.Group(); this.add(this.ghosts); const hide = new THREE.MeshBasicMaterial({ colorWrite: false });
+    this.ghost = Object.fromEntries(Object.entries(SHAPES).map(([k, v]) => { const g = new THREE.LatheGeometry([new THREE.Vector2(0, 0), ...v.map(([h, r]) => new THREE.Vector2(r * 0.92, h)), new THREE.Vector2(0, v.at(-1)[0])], 14), m = flat(new THREE.InstancedMesh(g, hide, 20), -1); m.count = 0; m.frustumCulled = false; this.ghosts.add(m); return [k, m]; }));
     // Gitter nur beim Einrichten
     const pts = []; for (let i = -4; i <= 4; i++) pts.push(i, 0.01, -4, i, 0.01, 4, -4, 0.01, i, 4, 0.01, i);
     this.grid = new THREE.LineSegments(new THREE.BufferGeometry().setAttribute('position', new THREE.Float32BufferAttribute(pts, 3)), new THREE.LineBasicMaterial({ color: '#29c5ff', transparent: true, opacity: 0.9, depthTest: false, toneMapped: false }));
@@ -36,7 +52,7 @@ export class BoardView extends THREE.Group {
     this.ring = flat(new THREE.Mesh(new THREE.RingGeometry(0.4, 0.49, 48), basic('#ffffff', 0.95)), 5); this.ring.rotation.x = -Math.PI / 2; this.ring.visible = false; this.add(this.ring);
     this.tiles = [0, 1].map((i) => { const m = bar(0, 0, 0.98, 0.98, basic(i ? '#29c5ff' : '#ffffff', i ? 0.42 : 0.35), 2); m.visible = false; this.add(m); return m; });
     this.cursor = bar(0, 0, 0.98, 0.98, basic('#ffcf5c', 0.5), 3); this.cursor.visible = false; this.add(this.cursor);
-    this.goals = new THREE.Group(); this.add(this.goals); this.dotGeo = new THREE.CircleGeometry(0.17, 32); this.hitGeo = new THREE.RingGeometry(0.36, 0.47, 40); this.goalMat = basic('#ffcf5c', 0.95);
+    this.goals = new THREE.Group(); this.warn = null; this.add(this.goals); this.dotGeo = new THREE.CircleGeometry(0.17, 32); this.hitGeo = new THREE.RingGeometry(0.36, 0.47, 40); this.goalMat = basic('#ffcf5c', 0.95);
     this.picked = bar(0, 0, 0.98, 0.98, basic('#ffcf5c', 0.8), 3); this.picked.visible = false; this.add(this.picked);
   }
   /** Setzt die Gruppe aus zwei gegenüberliegenden Ecken (a1 und h8, Weltkoordinaten) auf das Brett. */
@@ -51,7 +67,17 @@ export class BoardView extends THREE.Group {
     this.goals.clear(); const on = from !== null; this.mark(this.picked, from); this.arrow.visible = !on; for (const m of [this.ring, ...this.tiles]) m.material.visible = !on;
     for (const s of targets) { const m = flat(new THREE.Mesh(taken(s) ? this.hitGeo : this.dotGeo, this.goalMat), 4); m.rotation.x = -Math.PI / 2; m.position.copy(sqLocal(s, 0.02)); this.goals.add(m); }
   }
-  setup(on) { this.grid.visible = this.fill.visible = on; }
+  /** Stellung, deren Figuren die Linien verdecken. null = unbekannt. */
+  pieces(pos) { for (const m of Object.values(this.ghost)) m.count = 0; if (pos) pos.forEach((c, s) => { if (c !== '.') { const m = this.ghost[c.toLowerCase()]; if (m.count < 20) m.setMatrixAt(m.count++, new THREE.Matrix4().setPosition(sqLocal(s))); } }); for (const m of Object.values(this.ghost)) m.instanceMatrix.needsUpdate = true; }
+  /** Linien von vorn nach hinten aufziehen. */
+  reveal() { this.from = this.time.value; this.lineMat.uniforms.sweep.value = 0; }
+  live(on) { this.want = on ? 1 : 0; }
+  /** Felder zeigen, auf denen etwas nicht stimmt. */
+  hint(list) {
+    if (!this.warn) { this.warn = new THREE.Group(); this.add(this.warn); this.warnGeo = new THREE.RingGeometry(0.4, 0.5, 4, 1, Math.PI / 4); this.warnMat = basic('#ff9d3c', 0.95); }
+    this.warn.clear(); for (const s of list) { const m = flat(new THREE.Mesh(this.warnGeo, this.warnMat), 4); m.rotation.x = -Math.PI / 2; m.position.copy(sqLocal(s, 0.02)); m.scale.setScalar(1.35); this.warn.add(m); }
+  }
+  setup(on) { this.grid.visible = this.fill.visible = on; this.lines.visible = !on; }
   mark(mesh, s) { mesh.visible = s !== null && s !== undefined; if (mesh.visible) { const p = sqLocal(s, 0.012); mesh.position.copy(p); } }
   showMove(from, to) {
     for (const c of [...this.arrow.children]) { c.geometry.dispose(); this.arrow.remove(c); }
@@ -65,5 +91,8 @@ export class BoardView extends THREE.Group {
     }
     this.arrow.position.copy(a); this.arrow.rotation.y = Math.atan2(-(b.z - a.z), b.x - a.x); this.ring.position.copy(b).setY(0.02);
   }
-  tick(t) { this.time.value = t; const k = (t * 0.9) % 1; this.ring.scale.setScalar(0.85 + 0.3 * k); this.ring.material.opacity = 0.95 * (1 - k * k); }
+  tick(t) {
+    const u = this.lineMat.uniforms, dt = Math.min(0.1, t - this.time.value); this.time.value = t; if (u.sweep.value < 1) u.sweep.value = Math.min(1, (t - this.from) / 0.9);
+    u.live.value += ((this.want || 0) - u.live.value) * Math.min(1, dt * 5); u.glow.value = u.sweep.value < 1 ? 1 : u.glow.value * Math.exp(-dt * 2);
+    const k = (t * 0.9) % 1; this.ring.scale.setScalar(0.85 + 0.3 * k); this.ring.material.opacity = 0.95 * (1 - k * k); }
 }

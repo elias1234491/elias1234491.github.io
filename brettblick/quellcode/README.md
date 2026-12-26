@@ -7,11 +7,14 @@ Läuft im Browser der Meta Quest 3 / 3S (WebXR), ohne Installation. Für Trainin
 1. Seite über **https** im Quest-Browser öffnen, Kamera erlauben, AR starten.
 2. Grundstellung aufbauen und aufs Brett schauen. Die App findet es von selbst.
 3. Den Kopf ein paar Sekunden langsam im Kreis bewegen. So misst sie die Lage genau aus, danach liegt jede Linie auf dem Brett. Beim nächsten Start geht es schneller.
-4. Losspielen. Die App erkennt die Grundstellung von selbst, liest danach ständig mit und zeigt nach jedem Zug den nächsten Tipp. Die Live-Anzeige auf der Tafel sagt, was gerade fehlt (Hand im Bild, zu hoch geschaut). Antippen oder Taste A/X liest sofort, **Live an** schaltet um. `node tests/live.mjs` spielt eine Partie ohne einen einzigen Knopfdruck.
+4. Losspielen. Die App erkennt die Grundstellung von selbst, liest danach ständig mit und zeigt nach jedem Zug den nächsten Tipp. Die Live-Anzeige auf der Tafel sagt, was gerade fehlt (du ziehst gerade, zu hoch geschaut). Antippen oder Taste A/X liest sofort, **Live an** schaltet um. `node tests/live.mjs` spielt eine Partie ohne einen einzigen Knopfdruck.
 
 Ist sich die App unsicher, fragt sie nach. Züge lassen sich auch antippen: erst Figur, dann Zielfeld.
 
 ## Grenzen
+- Rochade: Reihenfolge egal. Steht erst der König, wartet die App auf den Turm.
+- Greifen mit bloßen Händen zählt über dem Brett nicht als Klick. Knöpfe auf der Tafel gehen weiter mit der Fingergeste.
+- Hängt etwas (Kamera, Bildleser, Stockfish), startet dieser Teil von selbst neu. Verpasste Züge und eine neu aufgebaute Grundstellung erkennt die App ebenfalls. `node tests/special.mjs` prüft diese Fälle.
 - Die App liest keine beliebige Stellung aus einem einzelnen Bild. Sie startet aus der Grundstellung oder einer von Hand eingegebenen Stellung und verfolgt ab dann die Züge.
 - Bei sehr ähnlichen Farben (dunkle Figur auf dunklem Holz) fragt sie öfter nach.
 - Beim Umwandeln nimmt die Kamera immer eine Dame an. Andere Figuren: Zug zurück, dann antippen.

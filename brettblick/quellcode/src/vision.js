@@ -483,6 +483,26 @@ export class Scorer {
     for (let k = 0; k < lab.length; k++) if (lab[k] < CLASSES) s += L[k * CLASSES + lab[k]];
     return s;
   }
+  /** Ausgangsstellung für near(): merkt sich je Bildpunkt, welche Figuren ihn verdecken (vorderste zuerst). */
+  from(pos) {
+    const v = this.view, n = v.floor.length; this.pos0 = pos; this.sum0 = this.score(pos); this.lab0 = this.buf.slice();
+    this.head = new Int32Array(n).fill(-1); this.next = []; this.who = []; this.rank ||= (() => { const r = new Uint8Array(64); v.order.forEach((s, i) => { r[s] = i + 1; }); return r; })();
+    for (const s of v.order) if (pos[s] !== '.') for (const k of v.mask(s, pos[s].toLowerCase())) { this.next.push(this.head[k]); this.who.push(s); this.head[k] = this.who.length - 1; }
+    this.mark = new Uint32Array(n); this.top = new Uint8Array(n); this.cls = new Uint8Array(n); this.done = new Uint32Array(n); this.id = 0; return this.sum0;
+  }
+  /** Punktzahl einer Stellung, die sich von der Ausgangsstellung nur auf wenigen Feldern unterscheidet. Rechnet nur diese Stellen nach: rund zehnmal schneller. */
+  near(pos) {
+    const p0 = this.pos0, v = this.view, L = this.L, diff = []; for (let s = 0; s < 64; s++) if (pos[s] !== p0[s]) diff.push(s); if (!diff.length) return this.sum0; if (diff.length > 14) return this.score(pos);
+    const id = ++this.id, gone = new Uint8Array(64), { mark, top, cls, done, head, next, who, rank } = this, areas = []; let sum = this.sum0;
+    for (const s of diff) if (p0[s] !== '.') { gone[s] = 1; areas.push(v.mask(s, p0[s].toLowerCase())); }
+    for (const s of diff) if (pos[s] !== '.') { const low = pos[s].toLowerCase(), c = pos[s] === low ? BLACK : WHITE, r = rank[s], m = v.mask(s, low); areas.push(m); for (const k of m) if (mark[k] !== id || r > top[k]) { mark[k] = id; top[k] = r; cls[k] = c; } }
+    for (const m of areas) for (const k of m) {
+      if (done[k] === id) continue; done[k] = id; let i = head[k]; while (i >= 0 && gone[who[i]]) i = next[i];
+      let c = v.floor[k]; if (i >= 0) { const s = who[i]; c = p0[s] === p0[s].toLowerCase() ? BLACK : WHITE; if (mark[k] === id && top[k] > rank[s]) c = cls[k]; } else if (mark[k] === id) c = cls[k];
+      const o = this.lab0[k]; if (c !== o) sum += (c < CLASSES ? L[k * CLASSES + c] : 0) - (o < CLASSES ? L[k * CLASSES + o] : 0);
+    }
+    return sum;
+  }
   /**
    * Wie schlecht passt jedes einzelne Feld (und jede Figur) zur Stellung? Liefert die größten Abweichungen, absteigend.
    * Bei der richtigen Stellung bleiben alle klein; eine Hand, ein Ärmel oder eine angehobene Figur fällt auf.

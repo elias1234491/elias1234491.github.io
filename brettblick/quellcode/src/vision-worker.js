@@ -7,12 +7,13 @@ import { locateBoard, fitCamera, fitBoth, headCorners, misfit, layBoard, refOf, 
 const FIRST = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR';
 let known = null, knownCell = 0; // Kamera und Feldgröße aus einer früheren Sitzung
 let probe = null, cam = null, start = DEFAULT_CAM, freedom = {}, obs = [], model = new ColorModel(), view = null, img = null, H = null, shot = null, refQuality = 1, goal = 0;
-const MOST = 28; let slip = null, limit = 0.8, drift = 0, early = {}, tries = { fen: '', list: [] };
-let seek = null, cell = 0, lock = null, away = [];
+const MOST = 28; let slip = null, limit = 0.8, drift = 0, turnTry = 0, early = {}, late = {}, tries = { fen: '', list: [] };
+let seek = null, cell = 0, lock = null, away = [], fast = 0, shaky = false; // fast: übliche Punktzahl der schnellen Verfolgung
 
 let sheet = null;
+// Alles hier rechnet mit 700 Punkten Breite. Das Bild gleich so klein zu holen spart Zeit und liest genauso gut.
 function pixels(b) {
-  const w = b.displayWidth || b.width, h = b.displayHeight || b.height; if (!sheet || sheet.canvas.width !== w || sheet.canvas.height !== h) sheet = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true, alpha: false });
+  const W = b.displayWidth || b.width, k = Math.min(1, 700 / W), w = Math.round(W * k), h = Math.round((b.displayHeight || b.height) * k); if (!sheet || sheet.canvas.width !== w || sheet.canvas.height !== h) sheet = new OffscreenCanvas(w, h).getContext('2d', { willReadFrequently: true, alpha: false }), sheet.imageSmoothingQuality = 'medium';
   sheet.drawImage(b, 0, 0, w, h); b.close(); return sheet.getImageData(0, 0, w, h);
 }
 const mul4 = (a, b) => { const o = new Array(16); for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) o[c * 4 + r] = a[r] * b[c * 4] + a[4 + r] * b[c * 4 + 1] + a[8 + r] * b[c * 4 + 2] + a[12 + r] * b[c * 4 + 3]; return o; };
@@ -34,7 +35,8 @@ const keepSd = (c, sd) => Object.defineProperty(c, 'sd', { value: sd, enumerable
 function settle(sure = false) {
   const now = { dx: cam.dx, dy: cam.dy, dz: cam.dz, turn: cam.turn, size: cam.size }, sd = cam.sd || 0; if (!lock || sure) { lock = { ...now, sd, n: 0 }; return now; }
   const ref = refOf(cell || 0.05), a = ref.map((p) => shiftOne(p, lock)), b = ref.map((p) => shiftOne(p, now)), d = Math.max(...a.map((p, i) => Math.hypot(p[0] - b[i][0], p[1] - b[i][1], p[2] - b[i][2])));
-  lock.n = d > 0.004 ? lock.n + 1 : 0; if ((sd < lock.sd * 0.7 && d > 0.002) || lock.n >= 4) lock = { ...now, sd, n: 0 };
+  // Sitzt das Raster schon genau, bleibt es liegen: nur eine klare, dauerhafte Abweichung darf es noch bewegen
+  const firm = lock.sd < 1.3 && obs.length >= 12; lock.n = d > (firm ? 0.006 : 0.004) ? lock.n + 1 : 0; if ((sd < lock.sd * 0.7 && d > (firm ? 0.004 : 0.002)) || lock.n >= (firm ? 8 : 4)) lock = { ...now, sd, n: 0 };
   return { dx: lock.dx, dy: lock.dy, dz: lock.dz, turn: lock.turn, size: lock.size };
 }
 const fit = () => (start === DEFAULT_CAM ? fitBoth(obs, freedom) : fitCamera(obs, start, freedom));
@@ -92,7 +94,10 @@ const api = {
     img = image; shot = { view: v, dv, dw, off, ref }; view = null; const c = cam || DEFAULT_CAM, at = headCorners(viewAt(shot, c), ref, cam || NO_SHIFT);
     if (goal && cam && !wide) {
       const p = project(cam, { ...shot, w: img.width, h: img.height }), t = p && trackBoard(img, cornersToH(p));
-      shot.points = t?.points; let r = t ? locateBoard(img, null, c, 'near', posOf(fen), 0, t.H) : null; if (!r || r.score < goal * 0.75) r = locateBoard(img, at, c, 'quick', posOf(fen), goal); if (r && r.score > goal * 0.75) { H = r.H; return { H, corners: r.corners, score: r.score }; }
+      shot.points = t?.points;
+      // Genug Kreuzungen sauber getroffen: genauso genau wie das langsame Nachmessen, aber viermal schneller
+      if (t && fast && !shaky && t.points.length >= 24 && t.score > 0.8 * fast) { H = t.H; return { H, corners: t.corners, score: goal * Math.min(1.1, t.score / fast) }; }
+      let r = t ? locateBoard(img, null, c, 'near', posOf(fen), 0, t.H) : null; if (!r || r.score < goal * 0.75) r = locateBoard(img, at, c, 'quick', posOf(fen), goal); if (r && r.score > goal * 0.75) { if (t) fast = fast ? fast * 0.7 + t.score * 0.3 : t.score; H = r.H; return { H, corners: r.corners, score: r.score }; }
       // Nicht dort, wo es sein sollte: im ganzen Bild neu suchen
       r = this.again(fen); if (r) return r;
     }
@@ -117,7 +122,7 @@ const api = {
       for (const [i, j] of slip ? [slip] : [[1, 1], [1, -1], [-1, 1], [-1, -1], [2, 0], [-2, 0], [0, 2], [0, -2]]) { const px = moveCorners(from, 0, i, j), h = cornersToH(px), v = new View(img, h, { focal: cam.f * img.width }), q = explain(v, model, a.fen, { maxPlies: 0 })[0].quality / refQuality; if (!best || q > best.q) best = { q, px, h, v, by: [i, j] }; }
       if (best.q > 0.8 && best.q > read.quality + 0.25) { loc.corners = best.px; H = best.h; view = best.v; slip = best.by; lastLook = before; read = this.explain(a); } else { H = h0; view = v0; slip = null; }
     } else if (read.quality > 0.8) slip = null;
-    const b = read.best[0], clean = !b.moves.length && !b.tag && read.quality > 0.93 && b.misfit[0] < 1.4 && read.moving <= 2;
+    shaky = read.quality < 0.6; const b = read.best[0], clean = !b.moves.length && !b.tag && read.quality > 0.93 && b.misfit[0] < 1.4 && read.moving <= 2;
     return { loc: { score: loc.score, corners: loc.corners }, acc: this.accept({ px: loc.corners, score: loc.score, keep, clean }), read };
   },
   /** Nur für Tests: Messpunkte herausgeben, Genauigkeitsgrenze ändern. */
@@ -162,7 +167,10 @@ const api = {
       return { V, m, h2, mid, vals: here, bad, hidden, swap, corners, fits: mid > (men.length > 12 ? 6 : 3) && !bad.length && hidden <= 2, rank: mid - 2 * bad.length - (swap ? 8 : 0) - Math.max(0, hidden - 2) };
     };
     let t = judge(r.corners, 15);
-    if ((!t.fits || t.swap) && cam && r.score > 5) {
+    // Weiße Figuren sind immer heller als schwarze, auch im Dunkeln. Ist es umgekehrt, liegt das Brett genau andersherum: sofort drehen.
+    if (t.swap && cam && r.score > 5) { const u = judge(moveCorners(r.corners, 2, 0, 0), 15); if (!u.swap) { t = u; pose = bake(2, 0, 0); cam = fit(); } }
+    // Alle anderen Lagen zu vergleichen ist teuer, darum nur bei jedem dritten vergeblichen Versuch
+    if (!pose && (!t.fits || t.swap) && cam && r.score > 5 && (t.swap || turnTry++ % 3 === 1)) {
       // Vielleicht liegt das Brett andersherum, oder das Gitter sitzt ein Feld daneben: Alle Möglichkeiten vergleichen
       const all = []; for (let k = 0; k < 4; k++) for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) if ((k || di || dj) && ((di + dj + k) % 2 === 0 || (!di && !dj))) all.push({ k, di, dj, t: judge(moveCorners(r.corners, k, di, dj), 8) });
       all.sort((a, b) => b.t.rank - a.t.rank); const b = all[0];
@@ -188,9 +196,14 @@ const api = {
         const u = judge(t.corners, 15, m.after), v = (q) => u.vals.find((x) => x.s === sq(q))?.v ?? -9; if (v(m.to) > 0.3 * u.mid && v(m.from) > 0.3 * u.mid && u.bad.length <= 4 && u.mid > 3.5 && !u.swap && u.rank > t.rank + 1.5 && (!best || u.rank > best.u.rank)) best = { u, m }; }
       if (best) { early = early.san === best.m.san ? { san: best.m.san, n: early.n + 1 } : { san: best.m.san, n: 1 }; if (early.n >= 2) { t = best.u; played = best.m.san; now = best.m.after; } } else early = {};
     }
+    // Mehrere Züge verpasst (Brett war weg, Kamera neu gestartet): mit den erkennbaren Farben die Zugfolge suchen
+    if (!t.fits && !t.swap && !played && tries.list.length >= 2 && t.mid > 2.5 && t.bad.length && t.bad.length <= 9 && t.hidden <= 2) {
+      const e = explain(t.V, t.m, fen, { maxPlies: 5, beam: 40 })[0], u = e.moves.length ? judge(t.corners, 15, e.fen) : null;
+      if (u && u.rank > t.rank + 1.5 && u.bad.length <= 1 && !u.swap) { const k = e.moves.join(' '); late = late.k === k ? { k, n: late.n + 1 } : { k, n: 1 }; if (late.n >= 2) { t = u; t.fits = true; played = e.moves; now = e.fen; late = {}; } }
+    }
     const ok = r.score > 6 && t.fits && !t.swap; H = t.h2; view = t.V; if (ok) tries.list = [];
     if (!cam) { if (r.score > 14) probe = c; else if (r.score < 9) probe = null; } // die Kamera ist damit grob bekannt, der nächste Versuch geht schneller
-    if (ok) { model = t.m; if (!cam) { obs = [o]; cam = fitBoth(obs); start = DEFAULT_CAM; freedom = {}; } goal = r.score; refQuality = Math.max(0.2, explain(view, model, now, { maxPlies: 0 })[0].quality); early = {}; }
+    if (ok) { model = t.m; if (!cam) { obs = [o]; cam = fitBoth(obs); start = DEFAULT_CAM; freedom = {}; } goal = r.score; fast = 0; shaky = false; refQuality = Math.max(0.2, explain(view, model, now, { maxPlies: 0 })[0].quality); early = {}; }
     return { ok, played, swap: !cam && t.fits && t.swap, score: r.score, bad: t.bad, hidden: t.hidden, mid: t.mid, corners: t.corners, show: cam && settle(!!pose), camera: cam, pose, sd: cam?.sd, turned: getSign() < 0 };
   },
   /** Ecken des Bretts im aktuellen Bild, gefunden ohne Vorgabe und passend zur erwarteten Stelle benannt. */
@@ -203,9 +216,11 @@ const api = {
     if (weight >= 1) refQuality = Math.max(0.2, explain(view, model, fen, { maxPlies: 0 })[0].quality);
   },
   /** back: Stellungen vor den letzten Zügen (jüngste zuerst). flip: dieselbe Stellung, andere Farbe am Zug. sure = auch ohne Auffälligkeit alles vergleichen. */
-  explain({ fen, maxPlies, back = [], flip = null, sure = false }) {
-    let all = explain(view, model, fen, { maxPlies });
-    if ((back.length || flip) && (sure || all[0].moves.length || all[0].misfit[0] >= 1.3)) all = explain(view, model, fen, { maxPlies, roots: [...back.map((f, i) => ({ fen: f, tag: 'back' + (i + 1), cost: 2, plies: i + 1 })), ...(flip ? [{ fen: flip, tag: 'flip', cost: 3.5, plies: 1 }] : [])] });
+  explain({ fen, maxPlies, back = [], flip = null, sure = false, deep = false }) {
+    let all = explain(view, model, fen, deep ? { maxPlies: 5, beam: 40, roots: [...back.map((f, i) => ({ fen: f, tag: 'back' + (i + 1), cost: 2 + i * 0.3, plies: i < 4 ? 4 : 5, width: 20 })), ...(flip ? [{ fen: flip, tag: 'flip', cost: 3.5, plies: 1 }] : []), ...(fen.startsWith(FIRST) ? [] : [{ fen: FIRST + ' w KQkq - 0 1', tag: 'neu', cost: 4, plies: 2 }])] } : { maxPlies });
+    // Ein klarer, sauberer Zug braucht den Vergleich mit früheren Stellungen nicht
+    const plain = !sure && all[0].moves.length === 1 && all[0].margin > 6 && all[0].misfit[0] < 1.3 && all[0].misfit[2] < 1 && all[0].quality > 0.9 * refQuality;
+    if (!plain && !deep && (back.length || flip) && (sure || all[0].moves.length || all[0].misfit[0] >= 1.3)) all = explain(view, model, fen, { maxPlies, roots: [...back.map((f, i) => ({ fen: f, tag: 'back' + (i + 1), cost: 2, plies: i + 1 })), ...(flip ? [{ fen: flip, tag: 'flip', cost: 3.5, plies: 1 }] : [])] });
     const moving = stir();
     // Felder, die nicht im Bild sind: Dort kann niemand etwas gesehen haben
     const pos = posOf(fen), hidden = []; for (let s = 0; s < 64; s++) { const m = view.mask(s, pos[s] === '.' ? 'p' : pos[s].toLowerCase()); let n = 0; for (const k of m) if (view.feat[k * 4] >= 0) n++; if (n < m.length * 0.6) hidden.push(s); }
@@ -214,12 +229,16 @@ const api = {
 };
 /** Auf wie vielen Feldern hat sich seit der letzten Ablesung etwas geändert? Solange eine Hand unterwegs ist, sind es viele. */
 let lastLook = null;
+/** Blickrichtung vom Brett zum Kopf (Einheitsvektor in Brettrichtung). */
+function eyeOf(v) { const p = [0, 1, 2].map((i) => -(v[i * 4] * v[12] + v[i * 4 + 1] * v[13] + v[i * 4 + 2] * v[14])), l = Math.hypot(...p) || 1; return p.map((x) => x / l); }
 function stir() {
   const sum = new Float32Array(192), n = new Float32Array(64), F = view.feat; for (let k = 0; k < view.square.length; k++) { const s = view.square[k]; if (s > 63 || F[k * 4] < 0) continue; n[s]++; for (let c = 0; c < 3; c++) sum[s * 3 + c] += F[k * 4 + c]; }
-  const now = sum.map((v, i) => v / (n[(i / 3) | 0] || 1)), was = lastLook; lastLook = { now, n }; if (!was) return 64;
+  const now = sum.map((v, i) => v / (n[(i / 3) | 0] || 1)), was = lastLook, eye = eyeOf(shot.view); lastLook = { now, n, eye }; if (!was) return 64;
+  // Bewegt sich der Kopf, verdecken die Figuren andere Stellen: Das ist keine Hand. Je größer der Blickwinkel dazwischen, desto großzügiger.
+  const slack = 1 + Math.min(2, Math.hypot(...eye.map((x, i) => x - was.eye[i])) / 0.05);
   // Belichtung herausrechnen: Der übliche Unterschied aller Felder ist keine Bewegung
   const d = []; for (let s = 0; s < 64; s++) if (n[s] > 20 && was.n[s] > 20) d.push(now[s * 3] / (was.now[s * 3] || 1)); if (d.length < 20) return 64; const g = [...d].sort((a, b) => a - b)[d.length >> 1]; let c = 0;
-  for (let s = 0; s < 64; s++) if (n[s] > 20 && was.n[s] > 20 && (Math.abs(now[s * 3] / g - was.now[s * 3]) > 11 || Math.abs(now[s * 3 + 1] - was.now[s * 3 + 1]) + Math.abs(now[s * 3 + 2] - was.now[s * 3 + 2]) > 0.13)) c++; return c;
+  for (let s = 0; s < 64; s++) if (n[s] > 20 && was.n[s] > 20 && (Math.abs(now[s * 3] / g - was.now[s * 3]) > 11 * slack || Math.abs(now[s * 3 + 1] - was.now[s * 3 + 1]) + Math.abs(now[s * 3 + 2] - was.now[s * 3 + 2]) > 0.13 * slack)) c++; return c;
 }
 /** Welche Aufnahme sagt am wenigsten Neues? Verschiedene Blickwinkel behalten, Doppelte weglassen (die neueste bleibt). */
 const unlike = (a, b) => Math.hypot(a[12] - b[12], a[13] - b[13], a[14] - b[14]) + 0.4 * Math.hypot(a[2] - b[2], a[6] - b[6], a[10] - b[10]) + 0.4 * Math.hypot(a[0] - b[0], a[4] - b[4], a[8] - b[8]);
@@ -228,8 +247,14 @@ function spare(list = obs) {
   for (let i = 0; i < list.length - 1; i++) for (let j = 0; j < list.length; j++) if (i !== j) { const v = unlike(list[i].view, list[j].view); if (v < best[0]) best = [v, Math.min(i, j)]; }
   return best[1];
 }
+// Eine stehende Kamera liefert dasselbe Bild immer wieder. Bewegt sich dabei der Kopf, sähe das aus, als rutsche das Brett weg: nie auswerten.
+let print = null;
+function awake({ image: { data }, view: v }) {
+  const now = new Uint8Array(1024), step = (data.length / 4 / 1024 | 0) * 4; for (let i = 0; i < 1024; i++) now[i] = data[i * step + 1];
+  if (print && now.every((x, i) => x === print.now[i])) { if (Math.max(...v.map((x, i) => Math.abs(x - print.v[i]))) > 0.003) throw new Error('Kamera steht'); } else print = { now, v: [...v] };
+}
 self.onmessage = (e) => {
-  const { id, op, args } = e.data;
-  try { if (args?.bitmap) args.image = pixels(args.bitmap); self.postMessage({ id, result: api[op](args || {}) }); }
+  const { id, op, args } = e.data, t = performance.now();
+  try { if (args?.bitmap) args.image = pixels(args.bitmap); if (args?.image && args.view) awake(args); const result = api[op](args || {}); self.postMessage({ id, result, ms: performance.now() - t }); }
   catch (err) { self.postMessage({ id, error: String(err?.stack || err) }); }
 };

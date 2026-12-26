@@ -53,7 +53,8 @@ export class Camera {
    * schwankt um viele Millisekunden: Bei bewegtem Kopf lägen die Linien jedes Mal woanders. Gibt es das im Browser nicht, bleibt null.
    */
   async #stamped() {
-    const track = this.track; if (!globalThis.MediaStreamTrackProcessor || !track || this.noFeed === track) return null;
+    const track = this.track; if (!globalThis.MediaStreamTrackProcessor || !track || (this.noFeed === track && (performance.now() < this.feedAgain || !this.fed))) return null;
+    this.noFeed = null;
     if (this.feed?.track !== track) {
       const feed = this.feed = { track, frame: null, delay: Infinity, n: 0 }, own = track.clone();
       (async () => {
@@ -67,7 +68,7 @@ export class Camera {
       })().catch(() => { this.noFeed = track; own.stop(); });
     }
     const f = this.feed, t0 = performance.now(), most = f.n ? 500 : 1500; while (!f.frame && performance.now() - t0 < most && this.noFeed !== track) await wait(4);
-    if (!f.frame) { this.noFeed = track; this.feed = null; return null; }
+    if (!f.frame) { this.noFeed = track; this.feedAgain = performance.now() + 4000; this.feed = null; return null; } this.fed = true;
     const bitmap = f.frame; f.frame = null; return { bitmap, time: f.ts + f.delay - LATENCY };
   }
   /** soft: Bild als ImageBitmap liefern. Das Auslesen der Bildpunkte macht dann der Worker, sonst stockt dabei kurz die Darstellung im Headset. */

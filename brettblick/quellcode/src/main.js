@@ -8,7 +8,7 @@ import { Camera, CameraError } from './camera.js';
 import { cornersToH } from './vision.js';
 import { NO_SHIFT, refOf } from './camera-model.js';
 
-const START = new Chess().fen(), MIN_MARGIN = 2, MIN_QUALITY = 0.45, MIN_GRID = 0.5, AUTO_MS = 300;
+const START = new Chess().fen(), MIN_MARGIN = 2, MIN_QUALITY = 0.45, MIN_GRID = 0.5, AUTO_MS = 100;
 const sqName = (s) => 'abcdefgh'[s & 7] + ((s >> 3) + 1), sqIndex = (n) => 'abcdefgh'.indexOf(n[0]) + (n[1] - 1) * 8;
 const posOf = (fen) => { const o = new Array(64).fill('.'); fen.split(' ')[0].split('/').forEach((row, r) => { let f = 0; for (const c of row) { if (c >= '1' && c <= '8') f += +c; else o[(7 - r) * 8 + f++] = c; } }); return o; };
 const place = (fen) => fen.split(' ')[0];
@@ -26,8 +26,14 @@ const saveCam = (c) => { try { if (c) localStorage.setItem(CAM_KEY, JSON.stringi
 
 /** Kleine Hülle: Aufrufe an den Bild-Worker als Promises. */
 class Vision {
-  constructor() { this.w = globalThis.BRETTBLICK ? new Worker(BRETTBLICK.vision) : new Worker(new URL('./vision-worker.js', import.meta.url), { type: 'module' }); this.n = 0; this.p = new Map(); this.w.onmessage = ({ data }) => { const p = this.p.get(data.id); this.p.delete(data.id); data.error ? p.rej(new Error(data.error)) : p.res(data.result); }; }
-  call(op, args) { return new Promise((res, rej) => { const id = ++this.n; this.p.set(id, { res, rej }); this.w.postMessage({ id, op, args }, args?.bitmap ? [args.bitmap] : args?.image ? [args.image.data.buffer] : []); }); }
+  constructor() { this.n = 0; this.p = new Map(); this.#boot(); }
+  #boot() {
+    this.w = globalThis.BRETTBLICK ? new Worker(BRETTBLICK.vision) : new Worker(new URL('./vision-worker.js', import.meta.url), { type: 'module' });
+    this.w.onmessage = ({ data }) => { const p = this.p.get(data.id); if (!p) return; clearTimeout(p.timer); this.p.delete(data.id); this.ms = data.ms || 0; data.error ? p.rej(new Error(data.error)) : p.res(data.result); };
+  }
+  /** Antwortet der Bildleser nicht mehr, darf nicht alles stehen bleiben: neu starten und Bescheid geben. */
+  #restart() { this.w.terminate(); const all = [...this.p.values()]; this.p.clear(); this.#boot(); for (const p of all) { clearTimeout(p.timer); p.rej(new Error('Bildleser neu gestartet')); } this.onRestart?.(); }
+  call(op, args) { return new Promise((res, rej) => { const id = ++this.n; this.p.set(id, { res, rej, timer: setTimeout(() => this.#restart(), op === 'look' ? 7000 : 25000) }); this.w.postMessage({ id, op, args }, args?.bitmap ? [args.bitmap] : args?.image ? [args.image.data.buffer] : []); }); }
 }
 
 export class App {
@@ -42,7 +48,7 @@ export class App {
     this.bar = new Surface(180, 1300, 0.05); this.side.add(this.bar.mesh);
     this.tag = new Surface(620, 250, 0.15); this.tag.mesh.renderOrder = 25; this.tag.mesh.material.depthTest = false; this.scene.add(this.tag.mesh); this.tag.mesh.visible = false;
     this.handles = [0, 1, 2, 3].map(() => { const m = new THREE.Mesh(new THREE.SphereGeometry(0.011, 24, 16), new THREE.MeshBasicMaterial({ color: '#ffffff', toneMapped: false, depthTest: false, transparent: true })); m.renderOrder = 8; m.visible = false; this.scene.add(m); return m; });
-    this.camera = new Camera(); this.vision = new Vision(); this.engine = new Engine();
+    this.camera = new Camera(); this.vision = new Vision(); this.engine = new Engine(); this.vision.onRestart = () => { if (this.manual) this.base && this.#fix(); else if (this.renderer.xr.isPresenting) this.#seek(); };
     this.poses = []; this.hands = []; this.white = true; this.manual = false; this.camFail = null; this.base = null; this.corr = { ...NO_SHIFT }; this.shift = { ...NO_SHIFT };
     this.auto = true; try { this.auto = localStorage.getItem('brettblick-auto') !== '0'; } catch { /* ohne Speicher einfach an */ }
     this.nextAuto = 0; this.rejected = new Set(); this.engineError = null; this.engine.ready.catch((e) => { this.engineError = e.message; });
@@ -76,7 +82,7 @@ export class App {
   async #openCamera() {
     try { await Promise.race([this.camera.open(), wait(20000).then(() => { throw new CameraError('virtual', 'keine Antwort', []); })]); if (await this.camera.black()) { const l = this.camera.track?.label || ''; this.camera.close(); throw new CameraError('virtual', 'schwarzes Bild', [l]); } }
     catch (e) { this.camFail = e; return false; }
-    this.camFail = null; this.manual = false; if (this.camera.changed && this.base) { saveCam(null); this.camera.changed = false; this.#seek(); } return true;
+    this.camFail = null; this.manual = this.reopen = false; if (this.camera.changed && this.base) { saveCam(null); this.camera.changed = false; this.#seek(); } return true;
   }
 
   // ---------- Zustände ----------
@@ -99,6 +105,11 @@ export class App {
     const h = { c, ray, dot, src: null, hit: null, btn: false }; this.hands[i] = h;
     c.addEventListener('connected', (e) => { h.src = e.data; }); c.addEventListener('disconnected', () => { h.src = null; });
     c.addEventListener('selectstart', () => this.#down(h)); c.addEventListener('selectend', () => this.#up(h));
+  }
+  /** Mit bloßen Händen ist jedes Greifen einer Figur für die Brille ein Klick. Solange die App selbst zusieht, zählt das nicht als Tippen. */
+  #grasping(h) {
+    if (!this.auto || !this.camera.live || !this.calibrated || !['play', 'ask', 'promo'].includes(this.state) || !(h.src?.hand || h.src?.profiles?.some((p) => /hand/.test(p)))) return false;
+    const p = this.board.worldToLocal(this.#tip(h)), over = Math.abs(p.x) < 5 && Math.abs(p.z) < 5 && p.y > -2 && p.y < 5; return over || !h.hit?.surface;
   }
   #tip(h) { return new THREE.Vector3(0, 0, -0.03).applyMatrix4(h.c.matrixWorld); }
   #buzz(h, v = 0.4, ms = 30) { try { h?.src?.gamepad?.hapticActuators?.[0]?.pulse(v, ms); } catch { /* egal */ } }
@@ -146,7 +157,7 @@ export class App {
     return plain === null || plain === undefined ? null : { square: plain, point: touch ? tip.clone() : hit, touch };
   }
   #down(h) {
-    h.hit = this.#aim(h);
+    h.hit = this.#aim(h); if (this.#grasping(h)) { h.hit = null; return; }
     if (h.hit?.surface) { if (h.hit.button) { this.#buzz(h); this.#click(h.hit.button, h); } return; }
     if (this.state === 'place') { this.drag = { h, from: this.#tip(h) }; this.#buzz(h); return; }
     if (this.state === 'adjust') {
@@ -331,6 +342,7 @@ export class App {
 
   async analyse() {
     if (this.busy || this.state !== 'play' || this.result) return;
+    if (this.auto && this.calibrated && this.camera.live) { this.#choose(null); this.nextAuto = 0; this.stuckAt = 1; this.rejected.clear(); this.#say('Ich schaue genau hin …'); return this.#evaluate(); }
     if (!this.camera.live) { await this.#findCamera(); if (!this.camera.live || this.auto) return; }
     this.busy = true; this.pick = null; this.board.focus(null); this.#showLines(null);
     await this.reading; // eine laufende automatische Ablesung erst zu Ende bringen
@@ -367,19 +379,24 @@ export class App {
   }
   // ---------- Live ----------
   /** Kurzer Zustand für die Tafel. good = läuft, sonst steht da, was gerade fehlt. */
-  #live(text, good = false) { if (this.why === text && this.liveGood === good) return; this.why = text; this.liveGood = good; if (this.state === 'play') this.draw(); }
+  #live(text, good = false) {
+    if (this.why === text && this.liveGood === good) { this.soon = null; return; }
+    // Eine neue Meldung erst zeigen, wenn sie kurz stehen bleibt. Sonst flackert der Text bei jedem Bild.
+    const now = performance.now(); if (this.soon?.text !== text) this.soon = { text, t: now }; if (this.why && now - this.soon.t < 700) return; this.soon = null; this.why = text; this.liveGood = good; if (this.state === 'play') this.draw(); }
   #autoTick() {
-    const now = performance.now(); if (this.pick !== null && now - this.pickedAt > 20000) this.#choose(null); // vergessene Auswahl darf nichts anhalten
+    const now = performance.now(); if (this.pick !== null && now - this.pickedAt > 8000) this.#choose(null); // vergessene Auswahl darf nichts anhalten
     if (this.busy || this.reading) return;
-    if (this.state === 'search' && this.camera.live) { if (now < this.nextAuto || this.poses.length < 5 || !this.#still(0.12, 0.3)) return; this.nextAuto = now + 40; this.reading = this.#autoFind().catch((e) => console.info('Suche: ' + e.message)).finally(() => { this.reading = null; }); return; }
+    if (this.state === 'search' && this.camera.live) { if (now < this.nextAuto || this.poses.length < 5 || !this.#still(0.12, 0.3)) return; this.nextAuto = now + 40; this.reading = this.#autoFind().then(() => { this.noPic = 0; }, (e) => { console.info('Suche: ' + e.message); this.#wake(e); }).finally(() => { this.reading = null; }); return; }
     // Kamera fehlt oder ging verloren: von selbst wieder holen, sobald der Browser sie anbietet
-    if (!this.camera.live) { if ((this.base || (this.state === 'search' && this.camFail)) && now > (this.nextOpen || 0) && ['play', 'camhelp', 'search'].includes(this.state)) { this.nextOpen = now + 3000; this.#regainCamera(); } return; }
+    if (!this.camera.live) { if ((this.base || (this.state === 'search' && (this.camFail || this.reopen))) && now > (this.nextOpen || 0) && ['play', 'camhelp', 'search'].includes(this.state)) { this.nextOpen = now + 3000; this.#regainCamera(); } return; }
     if (!this.auto || !this.base || this.pick !== null || now < this.nextAuto || !(this.state === 'play' || (this.state === 'ask' && this.askAuto))) return;
     const m = this.poses.at(-1)?.m; if (!m) return; const look = new THREE.Vector3(0, 0, -1).transformDirection(m), to = this.board.position.clone().sub(this.#head()).normalize();
     if (look.angleTo(to) > 0.75) return this.#live('Schau zum Brett');
-    if (!this.#still(0.05, 0.14)) { if (now - (this.steadyAt || now) > 1500) this.#live('Kopf kurz ruhig halten'); return; }
+    const late = now - (this.steadyAt || now) > 700; if (!this.#still(late ? 0.12 : 0.06, late ? 0.35 : 0.16)) { if (now - (this.steadyAt || now) > 2500) this.#live('Kopf kurz ruhig halten'); return; }
     this.steadyAt = now; this.nextAuto = now + AUTO_MS;
-    this.reading = (!this.calibrated || this.relearn ? this.#autoBegin(this.game.fen()) : this.result ? this.#autoBegin(START) : this.#autoRead()).catch((e) => { this.#live(/Kamera/.test(e.message) ? 'Warte auf das Kamerabild' : 'Einen Moment …'); console.info('Live: ' + e.message); }).finally(() => { this.reading = null; });
+    this.reading = (!this.calibrated || this.relearn ? this.#autoBegin(this.game.fen()) : this.result ? this.#autoBegin(START) : this.#autoRead()).then(() => { this.noPic = 0; }, (e) => {
+      this.#live(/Kamera/.test(e.message) ? 'Warte auf das Kamerabild' : 'Einen Moment …'); console.info('Live: ' + e.message); this.#wake(e);
+    }).finally(() => { this.reading = null; });
   }
   async #regainCamera() {
     if (this.regaining) return; this.regaining = true;
@@ -394,15 +411,15 @@ export class App {
   }
   /** Fängt von selbst an, sobald die Figuren richtig stehen. Nach dem Partieende wartet das auf die neue Grundstellung. */
   async #autoBegin(fen) {
-    const over = !!this.result, base = this.base, was = this.game.fen(), pic = await this.#shoot(base, true), still = this.sharp, r = await this.vision.call('begin', { ...pic, fen, still });
+    const over = !!this.result, base = this.base, was = this.game.fen(), pic = await this.#shoot(base, true), still = this.sharp, r = await this.vision.call('begin', { ...pic, fen: over || this.fails % 4 !== 3 ? fen : START, still }), anew = !over && this.fails % 4 === 3 && fen !== START;
     if (this.busy || this.base !== base || this.game.fen() !== was || this.state !== 'play' || !this.auto) return;
     if (r.pose) this.#adopt(r.pose); this.#take(r.show || (r.pose ? null : this.corr));
     if (r.swap && fen === START) { // Weiß steht auf der anderen Seite: Brett umdrehen statt zu fragen
       this.white = !this.white; const c = [0, 1, 2, 3].map((i) => this.board.corner(i)); this.board.place(c[2], c[0]); this.#dock(); this.#fix(); this.nextAuto = 0; return;
     }
     if (r.ok) {
-      this.fails = 0; this.board.hint([]); if (over) this.#newGame(START); this.loc = r; this.gridRef = Math.max(4, r.score); this.calibrated = true; this.relearn = false; this.qOk = 1; this.learnNext = false; this.lost = 0; if (this.seat !== null && this.seat !== undefined) this.#sit();
-      if (r.played) { this.#apply([r.played]); return this.#live('Live: ich sehe dein Brett', true); }
+      this.fails = 0; this.board.hint([]); if (over || anew) this.#newGame(START); this.loc = r; this.gridRef = Math.max(4, r.score); this.calibrated = true; this.relearn = false; this.qOk = 1; this.learnNext = false; this.lost = 0; if (this.seat !== null && this.seat !== undefined) this.#sit();
+      if (r.played) { this.#apply([r.played].flat()); return this.#live('Live: ich sehe dein Brett', true); }
       this.msg = { text: r.sd > 1.1 ? 'Brett erkannt. Beweg den Kopf noch kurz im Kreis, dann sitzen die Linien genau.' : 'Brett erkannt. Spiel einfach los.', tone: 'good' }; this.#live('Live: ich sehe dein Brett', true); return this.#evaluate();
     }
     if (over) return; this.fails = (this.fails || 0) + 1; if (this.fails < 2) return this.#live('Ich suche dein Brett …');
@@ -411,43 +428,56 @@ export class App {
   }
   async #autoRead() {
     const fen = this.game.fen(), valid = () => this.auto && !this.busy && this.game.fen() === fen && this.pick === null && (this.state === 'play' || (this.state === 'ask' && this.askAuto));
+    // Passt seit über einer Sekunde nichts, obwohl sich nichts bewegt: gründlich suchen, auch mehrere verpasste Züge oder eine neu aufgebaute Partie
+    const deep = !!this.stuckAt && performance.now() - this.stuckAt > 1200;
     const past = this.game.history({ verbose: true }), check = this.doubt === fen, flip = this.game.inCheck() ? null : this.#flipped(fen), pic = await this.#shoot(this.base, true);
-    const { loc, acc, read: r } = await this.vision.call('look', { ...pic, keep: this.sharp, least: this.gridRef * MIN_GRID, fen, maxPlies: (this.blur || 0) > 4 ? 3 : 2, back: past.slice(-2).reverse().map((m) => m.before), flip, sure: check }); if (acc) this.#seat(acc, this.sharp); if (!valid()) return;
+    const { loc, acc, read: r } = await this.vision.call('look', { ...pic, keep: this.sharp, least: this.gridRef * MIN_GRID, fen, maxPlies: (this.blur || 0) > 4 ? 3 : 2, back: past.slice(deep ? -8 : -2).reverse().map((m) => m.before), flip, sure: check, deep }); if (acc) this.#seat(acc, this.sharp); if (!valid()) return;
     if (!r) {
-      if (++this.lost >= 3) this.#live('Ich sehe das Brett nicht ganz'); if (this.lost === 25) this.#say('Brett weg? Dann Mehr, Brett neu suchen.', 'warn'); return;
+      if (++this.lost >= 3) this.#live('Ich sehe das Brett nicht ganz'); this.lostAt ||= performance.now(); if (performance.now() - this.lostAt > 5000) { this.lostAt = 0; this.#seek(); } return;
     }
-    this.lost = 0; this.loc = loc; const b = r.best[0]; this.last = r;
+    this.lost = this.lostAt = 0; this.loc = loc; const b = r.best[0]; this.last = r;
     // Wie gut passt ein freies Brett üblicherweise? Mit einer Hand im Bild passt nichts davon richtig, auch wenn ein Zug zufällig vorn liegt.
-    const [w1, , w3] = b.misfit, clean = w1 < 1.6 && w3 < 1.2, there = b.arrival >= 2 && b.overLifted >= 2, free = r.quality > 0.86 * Math.min(1, this.qOk || 1), calm = r.moving <= 2, strong = b.margin >= 5 && b.overLifted >= 5 && w1 < 1.35 && w3 < 1.05 && r.quality > 0.92 * Math.min(1, this.qOk || 1), news = b.moves.length || b.tag;
-    if (r.quality < MIN_QUALITY) { this.blur = (this.blur || 0) + 1; this.seen = null; return this.#live('Hand im Bild? Ich warte', true); }
+    const [w1, , w3, w4] = b.misfit, clean = w1 < 1.6 && w3 < 1.2, there = b.arrival >= 2 && b.overLifted >= 2, usual = Math.min(1, this.qOk || 1), free = r.quality > 0.86 * usual, calm = r.moving <= 2, strong = b.margin >= 5 && b.overLifted >= 5 && w1 < 1.35 && w3 < 1.05 && r.quality > 0.92 * usual, half = b.tag === 'halb', news = !half && (b.moves.length || b.tag);
+    // Eine Hand bewegt sich. Ruht das Bild seit einer Sekunde, ist keine da, auch wenn es wegen Licht oder Blickwinkel schlechter passt als sonst.
+    const now = performance.now(); if (!calm) { this.calmN = 0; this.stirAt = now; } else { this.calmN = (this.calmN || 0) + 1; if (this.calmN === 1) this.calmAt = now; } const rest = this.calmN >= 4 && now - this.calmAt > 1000, busy = now - (this.stirAt || 0) < 900 ? 'Du ziehst gerade …' : this.stuckAt && now - this.stuckAt > 6000 ? 'Prüf ' + b.where.map(sqName).join(' und ') : 'Ich schaue genau hin …';
+    if (!calm || half || (!news && clean && free)) this.stuckAt = 0; else this.stuckAt ||= now;
+    const settle = async () => { this.qOk = 0.7 * (this.qOk || 1) + 0.3 * Math.min(1, r.quality); if (this.learnNext || !free) { this.learnNext = false; await this.vision.call('learn', { fen, weight: free ? 0.2 : 0.12 }); } };
+    if (r.quality < MIN_QUALITY && !(rest && b.margin >= MIN_MARGIN)) { this.blur = (this.blur || 0) + 1; this.seen = null; return this.#live(busy, true); }
     if (r.hidden.length > 10 || (news && this.#squaresOf(b.from, b.moves).some((s) => r.hidden.includes(s)))) return this.#live('Schau etwas tiefer aufs Brett');
+    if (half) { this.seen = null; this.nextAuto = now + 60; if (calm && b.margin >= 1.5) this.#live('Rochade: Jetzt noch den Turm', true); return; }
     if (!news) { // nichts Neues
       this.seen = null; if (check && b.margin >= 4 && clean) this.doubt = null;
-      if (!clean && b.margin < MIN_MARGIN) { this.blur = (this.blur || 0) + 1; return this.#live('Hand im Bild? Ich warte', true); }
+      if (!clean && b.margin < MIN_MARGIN) { this.blur = (this.blur || 0) + 1; return this.#live(busy, true); }
       this.blur = 0; this.rejected.clear(); if (this.state === 'ask') this.#set('play'); this.#live('Live: ich sehe dein Brett', true);
-      // Farben erst an einem freien, ruhigen Brett nachlernen. Mit Hand im Bild würde sich Falsches einprägen.
-      if (clean && calm) { this.qOk = 0.7 * (this.qOk || 1) + 0.3 * Math.min(1, r.quality); if (this.learnNext && free) { this.learnNext = false; await this.vision.call('learn', { fen, weight: 0.2 }); } } return;
+      // Farben nur am ruhigen Brett nachlernen. Mit Hand im Bild würde sich Falsches einprägen.
+      // Passt das Bild überall gleichmäßig schlechter, liegt es am Licht. Passen nur ein, zwei Felder nicht, fehlt ein Zug: dann nichts lernen.
+      if (calm && ((clean && free) || (rest && w1 - w4 < 0.9))) { await settle(); this.stuckAt = 0; } return;
     }
-    const key = place(b.fen); if (this.rejected.has(key)) return;
-    this.nextAuto = performance.now() + 60; // gleich noch einmal hinsehen
-    if (!free || !(calm || strong)) { this.seen = null; this.blur = (this.blur || 0) + 1; return this.#live(calm ? 'Hand im Bild? Ich warte' : 'Du ziehst gerade …', true); }
+    const key = place(b.fen); if (this.rejected.has(key)) { if (now - (this.rejectAt ||= now) > 15000) { this.rejected.clear(); this.rejectAt = 0; } return; } this.rejectAt = 0;
+    this.nextAuto = now + 30; // gleich noch einmal hinsehen
+    if (!calm && !(strong && free)) { this.seen = null; this.blur = (this.blur || 0) + 1; return this.#live('Du ziehst gerade …', true); }
     this.seen = this.seen?.key === key ? { key, n: this.seen.n + 1 } : { key, n: 1 }; this.#live('Zug erkannt, ich prüfe …', true);
     // Zweimal hintereinander dasselbe, ohne Hand, Figur angekommen, kein Feld unerklärt: gilt. Knappe Fälle brauchen mehr Bilder und werden danach weiter geprüft.
-    const ok = b.margin >= MIN_MARGIN && there && clean, need = b.tag ? 3 : 2;
+    const ok = free && b.margin >= MIN_MARGIN && there && clean, need = b.tag ? 3 : 2;
     if (ok && calm && this.seen.n >= need && (!b.tag || b.margin >= 3)) return this.#accepted(b, null);
-    if (!b.tag && this.seen.n >= 4 && b.margin >= 0.7 && there && w1 < 1.9 && w3 < 1.3) return this.#accepted(b, b.fen);
+    if (!b.tag && there && ((free && this.seen.n >= 4 && b.margin >= 0.7 && w1 < 1.9 && w3 < 1.3) || (rest && this.seen.n >= 4 && b.margin >= MIN_MARGIN && w1 < 2.4 && w1 - w4 < 0.9))) return this.#accepted(b, b.fen);
+    if (!free) this.blur = (this.blur || 0) + 1;
     if (this.seen.n >= 10 && there && this.state === 'play') { this.cands = r.best.filter((c) => !c.tag && !this.rejected.has(place(c.fen))); if (this.cands.length) { this.#set('ask'); this.askAuto = true; } }
   }
   /** Erkannten Zug übernehmen. tag sagt, von welcher Stellung aus er zählt: '' = jetzige, backN = N Züge vorher, flip = dieselbe Farbe noch einmal. */
   #accepted(b, doubt) {
-    this.seen = null; this.blur = 0; this.doubt = doubt; this.learnNext = true; let text = null;
-    if (b.tag === 'flip') { const w = this.game.turn() === 'b'; this.game = new Chess(b.from); this.startFen = b.from; text = `${w ? 'Weiß' : 'Schwarz'} hat zweimal gezogen. Jetzt ist ${w ? 'Schwarz' : 'Weiß'} dran.`; }
+    this.seen = null; this.blur = this.stuckAt = 0; this.doubt = doubt; this.learnNext = true; let text = null;
+    if (b.tag === 'neu') { this.#newGame(START); this.relearn = false; text = 'Neue Partie.' + (b.moves.length ? ' Gesehen: ' + b.moves.map(de).join(', ') : ''); }
+    else if (b.tag === 'recht') { this.game = new Chess(b.from); this.startFen = b.from; }
+    else if (b.tag === 'flip') { const w = this.game.turn() === 'b'; this.game = new Chess(b.from); this.startFen = b.from; text = `${w ? 'Weiß' : 'Schwarz'} hat zweimal gezogen. Jetzt ist ${w ? 'Schwarz' : 'Weiß'} dran.`; }
     else if (b.tag) { for (let i = 0; i < +b.tag.slice(4); i++) this.game.undo(); text = b.moves.length ? 'Korrigiert: ' + b.moves.map(de).join(', ') : 'Zug zurückgenommen.'; }
     this.#apply(b.moves, text);
   }
   /** Dieselbe Stellung, aber die andere Farbe ist am Zug. */
   #flipped(fen) { const p = fen.split(' '); p[1] = p[1] === 'w' ? 'b' : 'w'; p[3] = '-'; const f = p.join(' '); return validateFen(f).ok ? f : null; }
   /** Start- und Zielfelder einer Zugfolge. */
+  /** Kommt länger kein neues Bild, die Kamera schließen. Sie wird gleich danach von selbst neu geöffnet. */
+  #wake(e) { if (!/Kamera/.test(e.message)) return; const now = performance.now(); this.noPic ||= now; if (now - this.noPic > 2000) { this.noPic = this.nextOpen = 0; this.reopen = true; this.camera.close(); } }
   #squaresOf(fen, moves) { const g = new Chess(fen), o = []; for (const x of moves) { const m = g.move(x); o.push(sqIndex(m.from), sqIndex(m.to)); } return o; }
   #apply(moves, text = null) {
     for (const m of moves) this.game.move(m); this.learnNext = true;
@@ -458,8 +488,8 @@ export class App {
     if (this.game.isGameOver()) { this.result = this.game.isCheckmate() ? `Schachmatt. ${turn === 'w' ? 'Schwarz' : 'Weiß'} gewinnt.` : this.game.isStalemate() ? 'Patt, also Remis.' : 'Remis.'; this.lines = null; return this.draw(); }
     this.result = null; this.thinking = true; this.draw();
     const conv = (ls) => ls.filter(Boolean).slice(0, 3).map((l) => { const g = new Chess(fen), u = l.pv[0], m = g.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); return { san: de(m.san), from: sqIndex(m.from), to: sqIndex(m.to), cp: l.cp === null ? null : l.cp * sign, mate: l.mate === null ? null : l.mate * sign, depth: l.depth }; });
-    let t0 = 0; const show = (ls) => { if (this.game.fen() === fen) { this.#showLines(conv(ls)); this.draw(); } };
-    try { const ls = await this.engine.analyse(fen, { ms: 1800, onInfo: (l) => { const n = performance.now(); if (n - t0 > 250 && l[0].depth >= 8) { t0 = n; show(l); } } }); if (this.game.fen() === fen) { this.thinking = false; show(ls); } }
+    let first = false; const show = (ls) => { if (this.game.fen() === fen) { this.#showLines(conv(ls)); this.draw(); } };
+    try { const ls = await this.engine.analyse(fen, { ms: 1000, onInfo: (l) => { if (!first && l[0].depth >= 7) { first = true; show(l); } } }); if (ls && this.game.fen() === fen) { this.thinking = false; show(ls); } }
     catch (e) { this.thinking = false; this.#say(e.message, 'warn'); }
   }
   #showLines(ls) {
